@@ -1,0 +1,12 @@
+# Core transcription + diarization
+# WhisperX bundles faster-whisper and pyannote.audio
+whisperx
+
+# PyTorch — install the CUDA version if you have an NVIDIA GPU:
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
+# CPU-only version (slower but works on any machine):
+torch
+torchaudio
+
+# HuggingFace hub (for downloading diarization models)
+huggingface_hub
