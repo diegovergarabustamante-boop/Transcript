@@ -238,6 +238,7 @@ DEFAULT_CONFIG = {
     "format": "txt",
     "min_speakers": None,
     "max_speakers": None,
+    "input_folder": str(Path(__file__).parent.resolve()),
 }
 
 
@@ -252,6 +253,11 @@ def load_config() -> dict:
                     cfg[key] = saved[key]
         except Exception:
             pass
+    if not cfg.get("input_folder"):
+        cfg["input_folder"] = str(Path(__file__).parent.resolve())
+    else:
+        folder = Path(cfg["input_folder"]).expanduser()
+        cfg["input_folder"] = str(folder.resolve()) if folder.is_dir() else str(Path(__file__).parent.resolve())
     cfg["hf_token"] = load_saved_token() or None
     return cfg
 
@@ -354,10 +360,12 @@ def _list_media(folder: Path) -> list:
         return []
 
 
-def select_file() -> Path:
+def select_file(config: dict) -> Path:
     """Permite al usuario elegir un archivo multimedia."""
-    # Carpeta inicial: directorio del script
-    current_folder = Path(__file__).parent.resolve()
+    current_folder = Path(config.get("input_folder") or Path(__file__).parent).expanduser().resolve()
+    if not current_folder.is_dir():
+        current_folder = Path(__file__).parent.resolve()
+        config["input_folder"] = str(current_folder)
 
     while True:
         header("Seleccionar archivo de audio / video")
@@ -390,6 +398,8 @@ def select_file() -> Path:
             p = Path(nueva).resolve()
             if p.is_dir():
                 current_folder = p
+                config["input_folder"] = str(current_folder)
+                save_config(config)
             else:
                 error(f"Carpeta no encontrada: {p}")
                 input("  Presiona Enter para continuar...")
@@ -405,6 +415,9 @@ def select_file() -> Path:
             path = Path(raw.strip('"')).resolve() if raw else None
 
         if path and path.exists():
+            if path.is_file():
+                config["input_folder"] = str(path.parent.resolve())
+                save_config(config)
             return path
         elif path:
             error(f"Archivo no encontrado: {path}")
@@ -423,6 +436,7 @@ def config_menu(config: dict) -> dict:
         token = config.get("hf_token")
         token_display = (token[:6] + "..." + token[-4:]) if token else "No configurado"
         fmt_display = dict(FORMATS).get(config["format"], config["format"])
+        folder_display = config.get("input_folder") or str(Path(__file__).parent.resolve())
 
         print(f"  [1] Modelo Whisper   :  {config['model']}")
         print(f"  [2] Idioma           :  {lang_display}")
@@ -430,9 +444,10 @@ def config_menu(config: dict) -> dict:
         print(f"  [4] Formato salida   :  {fmt_display}")
         print(f"  [5] Máx. hablantes   :  {config.get('max_speakers') or 'Auto'}")
         print(f"  [6] Mín. hablantes   :  {config.get('min_speakers') or 'Auto'}")
-        print(f"\n  [7] ← Volver\n")
+        print(f"  [7] Carpeta inicial  :  {folder_display}")
+        print(f"\n  [8] ← Volver\n")
 
-        opt = input("  Elige qué configurar (1-7): ").strip()
+        opt = input("  Elige qué configurar (1-8): ").strip()
 
         if opt == "1":
             header("Seleccionar modelo Whisper")
@@ -470,6 +485,18 @@ def config_menu(config: dict) -> dict:
             config["min_speakers"] = int(raw) if raw.isdigit() else None
 
         elif opt == "7":
+            header("Carpeta inicial")
+            actual = config.get("input_folder") or str(Path(__file__).parent.resolve())
+            print(f"  Carpeta actual: {actual}\n")
+            nueva = ask("Nueva carpeta", actual)
+            p = Path(nueva).expanduser().resolve()
+            if p.is_dir():
+                config["input_folder"] = str(p)
+            else:
+                error(f"Carpeta no encontrada: {p}")
+                input("  Presiona Enter para continuar...")
+
+        elif opt == "8":
             return config
 
 
@@ -746,7 +773,7 @@ def main():
                 input("  Presiona Enter para volver...")
                 continue
 
-            input_path = select_file()
+            input_path = select_file(config)
             if not input_path:
                 continue
 
