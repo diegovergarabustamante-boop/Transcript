@@ -184,6 +184,49 @@
         <div class="card transcript" id="transcript"></div>
       </div>
     </section>
+
+    <!-- ═══════════════ PRIMERA CONFIGURACIÓN ═══════════════ -->
+    <section class="view" id="viewSetup">
+      <div class="setup-wrap">
+        <div class="card setup-card">
+          <div class="setup-head">
+            <div class="setup-badge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg></div>
+            <div>
+              <h1 id="setupTitle">Un último paso antes de empezar</h1>
+              <p id="setupLead">Transcriptor necesita descargar sus componentes de inteligencia artificial. Solo se hace <b>una vez</b>.</p>
+            </div>
+          </div>
+
+          <div class="setup-facts" id="setupFacts">
+            <div><span class="k">Descarga</span><span class="v" id="sfSize">~3 GB</span></div>
+            <div><span class="k">Tiempo estimado</span><span class="v" id="sfTime">10–25 min</span></div>
+            <div><span class="k">Tu equipo</span><span class="v" id="sfGpu">…</span></div>
+          </div>
+
+          <ol class="setup-steps" id="setupSteps"></ol>
+
+          <div class="stage-bar idle" id="setupBar"><div></div></div>
+          <div class="setup-detail" id="setupDetail"></div>
+
+          <div class="card errbox" id="setupErr">
+            <h3>No se pudo completar la instalación</h3>
+            <pre id="setupErrText"></pre>
+          </div>
+
+          <div class="log-card setup-log" id="setupLogWrap">
+            <div class="log-head"><span class="live" id="setupLive"></span> Registro de la instalación</div>
+            <div class="log" id="setupLog"></div>
+          </div>
+
+          <div class="setup-actions">
+            <button class="btn primary" id="btnSetupStart">Instalar componentes</button>
+            <button class="btn danger" id="btnSetupCancel" style="display:none">Cancelar</button>
+            <button class="btn primary" id="btnSetupFinish" style="display:none">Reiniciar y empezar</button>
+          </div>
+          <p class="setup-note">Necesitas conexión a internet. Puedes dejar esta ventana abierta y hacer otras cosas.</p>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- ═══════════════ MODAL TOKEN ═══════════════ -->

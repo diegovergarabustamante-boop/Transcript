@@ -4,3 +4,10 @@ Videos a transcribir/
 .venv/
 venv/
 __pycache__/
+*.pyc
+app.log
+
+# Artefactos del instalador (se regeneran con installer\build.ps1)
+installer/build/
+installer/cache/
+dist/

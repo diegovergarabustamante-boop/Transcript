@@ -24,11 +24,32 @@ from pathlib import Path
 # ─────────────────────────────────────────────────────────────────────────────
 
 APP_DIR = Path(__file__).resolve().parent
-# En una instalación empaquetada se puede redirigir con TRANSCRIBER_DATA_DIR
-DATA_DIR = Path(os.environ.get("TRANSCRIBER_DATA_DIR") or APP_DIR)
+
+# Instalación con el instalador (.exe):  <raíz>\python\python.exe  y  <raíz>\app\engine.py
+INSTALL_ROOT = APP_DIR.parent
+IS_INSTALLED = (INSTALL_ROOT / "python" / "python.exe").exists()
+
+if os.environ.get("TRANSCRIBER_DATA_DIR"):
+    DATA_DIR = Path(os.environ["TRANSCRIBER_DATA_DIR"])
+elif IS_INSTALLED:
+    # Config y token fuera de la carpeta del programa (sobreviven a actualizaciones)
+    DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Transcriptor"
+else:
+    DATA_DIR = APP_DIR
+try:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
 
 TOKEN_FILE = DATA_DIR / ".hf_token"
 CONFIG_FILE = DATA_DIR / ".transcriber_config.json"
+
+# FFmpeg descargado por la propia app (instalada) o puesto junto al proyecto (desarrollo)
+FFMPEG_DIR = (INSTALL_ROOT if IS_INSTALLED else APP_DIR) / "ffmpeg"
+FFMPEG_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+TORCH_VERSION = "2.8.0"
+TORCH_INDEX_CUDA = "https://download.pytorch.org/whl/cu128"
+TORCH_INDEX_CPU = "https://download.pytorch.org/whl/cpu"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Constantes
@@ -161,7 +182,10 @@ def ensure_whisperx():
     """
     Si whisperx no está disponible en el Python actual busca otro que sí lo
     tenga y relanza el script con él.
+    (En una instalación con el instalador no se busca: la app usa su propio Python.)
     """
+    if IS_INSTALLED:
+        return
     try:
         import whisperx  # noqa: F401
         return
@@ -206,8 +230,8 @@ def refresh_windows_path():
         except Exception:
             pass
 
-    # FFmpeg empaquetado con la aplicación tiene prioridad
-    for sub in (APP_DIR / "ffmpeg" / "bin", APP_DIR / "ffmpeg"):
+    # FFmpeg empaquetado/descargado por la aplicación tiene prioridad
+    for sub in (FFMPEG_DIR / "bin", FFMPEG_DIR):
         if (sub / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")).exists():
             os.environ["PATH"] = str(sub) + os.pathsep + os.environ.get("PATH", "")
             break
@@ -434,6 +458,227 @@ def verify_hf_token(token: str) -> dict:
         except Exception:
             out["models"][repo] = False
     return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Instalación del entorno (primer uso de la versión instalada)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def runtime_status() -> dict:
+    """¿Están instaladas las piezas pesadas? (no las importa: es instantáneo)."""
+    import importlib.util as iu
+    st = {
+        "whisperx": iu.find_spec("whisperx") is not None,
+        "torch": iu.find_spec("torch") is not None,
+        "ffmpeg": check_ffmpeg(),
+    }
+    st["ready"] = all(st.values())
+    return st
+
+
+def _python_console_exe() -> str:
+    """python.exe (con consola) junto al intérprete actual: pythonw no sirve para capturar pip."""
+    exe = Path(sys.executable)
+    cand = exe.with_name("python.exe")
+    return str(cand if cand.exists() else exe)
+
+
+def _run_pip(args: list, info: dict, emit, cancel_event) -> None:
+    """Ejecuta `pip install ...` y transmite su salida. Lanza RuntimeError si falla."""
+    import re
+
+    cmd = [_python_console_exe(), "-m", "pip", "install", "--no-input",
+           "--disable-pip-version-check", "--progress-bar", "raw"] + args
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace", creationflags=_NO_WINDOW,
+    )
+    tail, current, last_emit, last_pct = [], "", 0.0, -1.0
+    try:
+        for raw in proc.stdout:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                raise CancelledError()
+            line = raw.strip()
+            if not line:
+                continue
+            m = re.match(r"Progress (\d+) of (\d+)", line)
+            if m:
+                done, total = int(m.group(1)), int(m.group(2))
+                pct = done / total * 100 if total else None
+                now = time.time()
+                if pct is not None and (pct - last_pct >= 1.0 or now - last_emit >= 1.0 or pct >= 100):
+                    last_pct, last_emit = pct, now
+                    emit({**info, "pct": pct, "detail": current, "line": None})
+                continue
+            tail.append(line)
+            tail[:] = tail[-25:]
+            if line.startswith("Downloading "):
+                current = line[len("Downloading "):]
+                last_pct = -1.0
+            emit({**info, "pct": None, "detail": current, "line": line})
+        code = proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        raise
+    if code != 0:
+        raise RuntimeError("La instalación de componentes falló:\n" + "\n".join(tail[-12:]))
+
+
+def _download_ffmpeg(info: dict, emit, cancel_event) -> None:
+    """Descarga FFmpeg (build 'essentials') y extrae solo ffmpeg.exe a FFMPEG_DIR/bin."""
+    import urllib.request
+    import tempfile
+    import zipfile
+
+    req = urllib.request.Request(FFMPEG_URL, headers={"User-Agent": "Transcriptor/1.0"})
+    fd, tmp_zip = tempfile.mkstemp(prefix="ffmpeg_", suffix=".zip")
+    os.close(fd)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_zip, "wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done, last_emit = 0, 0.0
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError()
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                now = time.time()
+                if now - last_emit >= 0.5:
+                    last_emit = now
+                    emit({**info, "pct": (done / total * 100) if total else None,
+                          "detail": f"ffmpeg ({done / 1_048_576:.0f}"
+                                    f"{' de ' + format(total / 1_048_576, '.0f') if total else ''} MB)",
+                          "line": None})
+        emit({**info, "pct": 100.0, "detail": "Extrayendo ffmpeg.exe…", "line": "Extrayendo ffmpeg.exe…"})
+        dest = FFMPEG_DIR / "bin"
+        dest.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(tmp_zip) as z:
+            member = next((n for n in z.namelist() if n.lower().endswith("/bin/ffmpeg.exe")), None)
+            if member is None:
+                raise RuntimeError("El archivo descargado de FFmpeg no contiene ffmpeg.exe.")
+            with z.open(member) as src, open(dest / "ffmpeg.exe", "wb") as dst:
+                while True:
+                    block = src.read(1024 * 1024)
+                    if not block:
+                        break
+                    dst.write(block)
+    finally:
+        try:
+            os.remove(tmp_zip)
+        except OSError:
+            pass
+    refresh_windows_path()
+
+
+def install_runtime(emit, cancel_event=None) -> dict:
+    """
+    Instala lo necesario para transcribir: PyTorch (CUDA o CPU según el equipo),
+    whisperx y FFmpeg. `emit(info)` recibe:
+      {step, steps_total, label, pct (None|0-100), detail, line (None|texto para el registro)}
+    Devuelve {"cuda": bool}. Lanza RuntimeError / CancelledError.
+    """
+    st = runtime_status()
+    steps = [
+        ("Revisando tu equipo", True),
+        ("Descargando PyTorch (el motor de inteligencia artificial)", not st["torch"]),
+        ("Instalando el motor de transcripción", not st["whisperx"]),
+        ("Descargando FFmpeg (lectura de audio y video)", not st["ffmpeg"]),
+        ("Comprobando que todo funciona", True),
+    ]
+    total = len(steps)
+
+    def info(i):
+        return {"step": i, "steps_total": total, "label": steps[i][0]}
+
+    def say(i, line, pct=None, detail=""):
+        emit({**info(i), "pct": pct, "detail": detail, "line": line})
+
+    # 0. Revisar el equipo
+    gpu = nvidia_gpu_name()
+    use_cuda = bool(gpu)
+    say(0, f"GPU NVIDIA detectada: {gpu}. Se instalará PyTorch con CUDA." if gpu
+        else "No se detectó GPU NVIDIA. Se instalará PyTorch para CPU (más lento).")
+
+    # 1. PyTorch
+    if steps[1][1]:
+        index = TORCH_INDEX_CUDA if use_cuda else TORCH_INDEX_CPU
+        say(1, f"Instalando PyTorch {TORCH_VERSION} ({'CUDA' if use_cuda else 'CPU'}). "
+               "Es la descarga más grande (varios GB): puede tardar.")
+        _run_pip([f"torch=={TORCH_VERSION}", f"torchaudio=={TORCH_VERSION}", "--index-url", index],
+                 info(1), emit, cancel_event)
+    else:
+        say(1, "PyTorch ya está instalado.")
+
+    # 2. whisperx y dependencias
+    #    Importante: NO reinstalar torch/torchaudio desde PyPI (pisaría la build CUDA).
+    if steps[2][1]:
+        say(2, "Instalando whisperx, pyannote y dependencias…")
+        req = APP_DIR / "requirements.txt"
+        filtered = []
+        for line in req.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            name = s.split("==")[0].split(">=")[0].split("<=")[0].split("<")[0].split(">")[0].split("[")[0].strip().lower()
+            if name in ("torch", "torchaudio", "torchvision"):
+                continue
+            filtered.append(s)
+        if not filtered:
+            filtered = ["whisperx>=3.3,<4", "huggingface_hub"]
+        import tempfile
+        fd, tmp_req = tempfile.mkstemp(prefix="tr_req_", suffix=".txt")
+        os.close(fd)
+        try:
+            Path(tmp_req).write_text("\n".join(filtered) + "\n", encoding="utf-8")
+            _run_pip(["-r", tmp_req], info(2), emit, cancel_event)
+        finally:
+            try:
+                os.remove(tmp_req)
+            except OSError:
+                pass
+    else:
+        say(2, "El motor de transcripción ya está instalado.")
+
+    # 3. FFmpeg
+    if steps[3][1]:
+        say(3, "Descargando FFmpeg…")
+        try:
+            _download_ffmpeg(info(3), emit, cancel_event)
+        except CancelledError:
+            raise
+        except RuntimeError:
+            raise
+        except Exception as exc:  # red caída, sin permisos, etc.
+            raise RuntimeError(
+                f"No se pudo descargar FFmpeg ({type(exc).__name__}: {exc}).\n"
+                "Revisa tu conexión a internet, o instálalo manualmente con:  "
+                "winget install --id Gyan.FFmpeg -e"
+            ) from exc
+    else:
+        say(3, "FFmpeg ya está disponible.")
+
+    # 4. Comprobación en un proceso nuevo (importa de verdad los paquetes recién instalados)
+    say(4, "Comprobando la instalación (la primera vez puede tardar un minuto)…")
+    r = subprocess.run(
+        [_python_console_exe(), "-c",
+         "import whisperx, torch; print('CUDA' if torch.cuda.is_available() else 'CPU')"],
+        capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=600,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("La instalación terminó pero no se pudo cargar whisperx:\n"
+                           + (r.stderr or r.stdout)[-800:])
+    cuda = "CUDA" in r.stdout
+    say(4, "Todo listo. Aceleración por GPU: " + ("activada ✓" if cuda else "no disponible (se usará CPU)."),
+        pct=100.0)
+    return {"cuda": cuda}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

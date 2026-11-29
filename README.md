@@ -22,14 +22,28 @@ Programa con menú interactivo que:
 
 ---
 
-## Instalación (una sola vez)
+## Instalación
 
-### 1. Python 3.10, 3.11 o 3.12
+### Opción A — Instalador (recomendado para cualquier persona)
+
+1. Descarga **`dist\Transcriptor-Setup-0.1.0.exe`** (o la última versión publicada).
+2. Haz doble clic. Se instala **sin permisos de administrador** en tu carpeta de usuario.
+3. Abre **Transcriptor** desde el acceso directo del escritorio o del menú Inicio.
+4. La primera vez verás **“Un último paso antes de empezar”**: pulsa **Instalar componentes**.
+   - Descarga sola PyTorch (con GPU NVIDIA si la hay, o CPU si no), WhisperX y FFmpeg.
+   - Son unos **1–4 GB** y tarda **10–25 min** según tu internet y si tienes GPU. Solo ocurre una vez.
+5. Cuando termine, pulsa **Reiniciar y empezar**.
+
+> Windows puede mostrar “editor desconocido” (SmartScreen) porque el instalador aún no está firmado. Pulsa **Más información → Ejecutar de todas formas**.
+
+### Opción B — Desde el código (desarrolladores)
+
+#### 1. Python 3.10, 3.11 o 3.12
 Descarga desde https://www.python.org/downloads/
 
 > **Importante:** Python 3.13 o superior **no** es compatible todavía (`whisperx`, `ctranslate2` y `pyannote` no publican paquetes para esas versiones). Si tienes una versión más nueva, instala 3.12 en paralelo; ambas pueden convivir.
 
-### 2. FFmpeg
+#### 2. FFmpeg
 Necesario para extraer audio de archivos de video.
 
 **Con winget (recomendado en Windows):**
@@ -37,29 +51,12 @@ Necesario para extraer audio de archivos de video.
 winget install --id Gyan.FFmpeg -e
 ```
 
-**Manual:**
-1. Descarga desde https://ffmpeg.org/download.html (versión "essentials_build")
-2. Descomprime y copia el contenido a `C:\ffmpeg\`
-3. Agrega `C:\ffmpeg\bin` a la variable de entorno `PATH`
-4. Abre una terminal nueva y verifica con `ffmpeg -version`
-
-### 3. Dependencias de Python
-Abre PowerShell en esta carpeta y ejecuta:
-
+#### 3. Dependencias de Python
 ```powershell
-.\setup.ps1
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-Crea el entorno `.venv`, detecta si tienes GPU NVIDIA e instala todo.
-
-> Ejecútalo desde una terminal **PowerShell** abierta en esta carpeta (sirve la terminal integrada de VS Code/Cursor o una externa). Si Windows dice que "la ejecución de scripts está deshabilitada", usa:
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File .\setup.ps1
-> ```
-> No hagas doble clic sobre el archivo: la ventana se cierra al terminar y no verías los mensajes.
-
-O hazlo a mano:
-
+O a mano:
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -67,13 +64,9 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-> **GPU NVIDIA (opcional, mucho más rápido):** instala PyTorch con CUDA antes del resto:
-> ```powershell
-> pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
-> pip install -r requirements.txt
-> ```
+> **GPU NVIDIA:** `pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128`
 
-### 4. Token de HuggingFace (para identificar hablantes)
+### Token de HuggingFace (para identificar hablantes)
 
 Sin este paso el programa transcribe, pero **no** diferencia hablantes (todo sale como un solo hablante).
 
@@ -92,7 +85,8 @@ Sin este paso el programa transcribe, pero **no** diferencia hablantes (todo sal
 
 ### Interfaz gráfica (recomendada)
 
-Haz doble clic en **`Transcriptor.bat`** (o ejecuta `python app.py` con el entorno activado).
+- **Con el instalador:** abre **Transcriptor** desde el escritorio o el menú Inicio.
+- **Desde el código:** haz doble clic en **`Transcriptor.bat`** (o `python app.py` con el entorno activado).
 
 1. Arriba a la izquierda defines dos carpetas (botón **Cambiar**; **Abrir** las muestra en el Explorador):
    - **Carpeta con tus videos y audios:** sus archivos aparecen en una lista (con búsqueda). Haz clic en uno para elegirlo; los que ya tienen transcripción muestran **✓ transcrito**.
@@ -190,7 +184,23 @@ Aunque ejecutes `python` con otra versión, el programa se relanza solo con el P
 
 ---
 
+## Construir el instalador (solo quien empaqueta)
+
+Requisitos: Inno Setup 6 (`winget install JRSoftware.InnoSetup`) e internet la primera vez.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build.ps1
+```
+
+Genera `dist\Transcriptor-Setup-<versión>.exe` (~12 MB). El `.exe` es ligero: las dependencias de IA las descarga la propia app en el primer arranque.
+
+---
+
 ## Solución de problemas
+
+**La primera instalación de componentes falla**
+- Necesitas internet estable. Vuelve a abrir la app y pulsa **Reanudar** o **Reintentar**: lo ya descargado se conserva.
+- Si no abre la ventana: instala [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
 **`pip install` falla con `ctranslate2` / "No matching distribution"**
 - Estás usando Python 3.13 o superior. Instala Python 3.12 y usa `.\setup.ps1`.

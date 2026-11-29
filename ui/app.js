@@ -371,7 +371,114 @@ async function startJob() {
   }
 }
 
+/* ─────────────────────────── primera configuración ─────────────────────────── */
+const SETUP_STEPS = ["Revisar tu equipo", "Descargar PyTorch (motor de IA)", "Instalar el motor de transcripción", "Descargar FFmpeg (audio y video)", "Comprobar que todo funciona"];
+
+function setupLog(msg, cls = "") {
+  const log = $("#setupLog");
+  const row = document.createElement("div");
+  row.className = "l " + (cls || (/^✗/.test(msg) ? "err" : /^✓|Todo listo/.test(msg) ? "ok" : ""));
+  row.innerHTML = `<span class="t">${clock((Date.now() - (state.setupT0 || Date.now())) / 1000)}</span>`;
+  row.appendChild(document.createTextNode(msg));
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
+  log.appendChild(row);
+  while (log.childElementCount > 600) log.firstChild.remove();
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+
+function renderSetupSteps(active, doneUpTo) {
+  const rt = state.init.runtime || {};
+  const skip = [false, !!rt.torch, !!rt.whisperx, !!rt.ffmpeg, false];
+  const ol = $("#setupSteps");
+  ol.innerHTML = "";
+  SETUP_STEPS.forEach((name, i) => {
+    const li = document.createElement("li");
+    const finished = i < doneUpTo;
+    li.className = (finished ? "done " : "") + (i === active ? "active " : "") + (skip[i] && !finished && i !== active ? "skip" : "");
+    li.innerHTML = `<span class="dot">${finished ? ICON_CHECK : i + 1}</span><span>${name}${skip[i] ? " · ya instalado" : ""}</span>`;
+    ol.appendChild(li);
+  });
+}
+
+function openSetup() {
+  const rt = state.init.runtime || {};
+  const gpu = state.init.gpu_name;
+  const missingTorch = !rt.torch;
+  $("#sfSize").textContent = missingTorch ? (gpu ? "~4 GB" : "~1 GB") : "< 500 MB";
+  $("#sfTime").textContent = missingTorch ? (gpu ? "10–25 min" : "5–10 min") : "2–5 min";
+  $("#sfGpu").textContent = gpu ? gpu : "Sin GPU NVIDIA (modo CPU)";
+  $("#setupSteps").classList.remove("show");
+  $("#gpuChip").className = "chip warn";
+  $("#gpuText").textContent = "Instalación pendiente";
+  showView("viewSetup");
+}
+
+async function startSetup() {
+  state.setupT0 = Date.now();
+  state.setupRunning = true;
+  $("#setupFacts").style.display = "none";
+  $("#setupErr").classList.remove("show");
+  $("#setupLog").innerHTML = "";
+  $("#setupSteps").classList.add("show");
+  ["#setupBar", "#setupDetail", "#setupLogWrap"].forEach((s) => $(s).classList.add("show"));
+  $("#setupBar").classList.add("idle");
+  $("#btnSetupStart").style.display = "none";
+  $("#btnSetupCancel").style.display = "";
+  $("#btnSetupCancel").disabled = false;
+  $("#setupLive").style.display = "";
+  $("#setupTitle").textContent = "Instalando componentes…";
+  $("#setupLead").innerHTML = "No cierres la aplicación. Esto solo se hace <b>una vez</b>.";
+  renderSetupSteps(0, 0);
+  const r = await api.install_runtime();
+  if (!r.ok) { bridge.onSetupError(r.error); }
+}
+
 const bridge = {
+  onSetup(info) {
+    if (!state.setupRunning) return;
+    renderSetupSteps(info.step, info.step);
+    const bar = $("#setupBar");
+    bar.classList.toggle("idle", info.pct == null);
+    $("div", bar).style.width = (info.pct || 0) + "%";
+    $("#setupDetail").textContent = (info.detail ? info.detail + "  " : "") + (info.pct != null ? Math.round(info.pct) + "%" : "");
+    $("#setupTitle").textContent = info.label + "…";
+    if (info.line) setupLog(info.line);
+  },
+  onSetupDone(res) {
+    state.setupRunning = false;
+    renderSetupSteps(-1, SETUP_STEPS.length);
+    $("#setupBar").classList.remove("idle");
+    $("div", $("#setupBar")).style.width = "100%";
+    $("#setupDetail").textContent = "";
+    $("#setupLive").style.display = "none";
+    $("#setupTitle").textContent = "¡Todo listo!";
+    $("#setupLead").innerHTML = res.cuda ? "Se activó la aceleración por <b>GPU</b>. Pulsa el botón para empezar."
+      : "Funcionará con el procesador (CPU). Pulsa el botón para empezar.";
+    $("#btnSetupCancel").style.display = "none";
+    $("#btnSetupFinish").style.display = "";
+  },
+  onSetupCancelled() {
+    state.setupRunning = false;
+    $("#setupLive").style.display = "none";
+    $("#setupTitle").textContent = "Instalación cancelada";
+    $("#setupLead").textContent = "Puedes reanudarla cuando quieras: lo ya descargado se conserva.";
+    setupLog("Instalación cancelada por el usuario.", "warn");
+    $("#btnSetupCancel").style.display = "none";
+    $("#btnSetupStart").style.display = "";
+    $("#btnSetupStart").textContent = "Reanudar instalación";
+  },
+  onSetupError(msg) {
+    state.setupRunning = false;
+    $("#setupLive").style.display = "none";
+    $("#setupTitle").textContent = "Algo salió mal";
+    $("#setupLead").textContent = "Revisa tu conexión a internet y vuelve a intentarlo.";
+    $("#setupErrText").textContent = msg;
+    $("#setupErr").classList.add("show");
+    setupLog("✗ " + String(msg).split("\n")[0], "err");
+    $("#btnSetupCancel").style.display = "none";
+    $("#btnSetupStart").style.display = "";
+    $("#btnSetupStart").textContent = "Reintentar";
+  },
   onProgress(info) {
     if (!state.running) return;
     const idx = info.stage_index || 0;
@@ -587,6 +694,10 @@ function wireEvents() {
   $("#btnCopy").onclick = copyText;
   $("#btnNew").onclick = () => showView("viewHome");
 
+  $("#btnSetupStart").onclick = startSetup;
+  $("#btnSetupCancel").onclick = () => { api.cancel_setup(); $("#btnSetupCancel").disabled = true; setupLog("Cancelando…", "warn"); };
+  $("#btnSetupFinish").onclick = () => api.restart_app();
+
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeTokenModal(); });
 }
 
@@ -603,6 +714,11 @@ async function boot() {
   renderFolders();
   loadLibrary();
   buildStepper();
+  if (!state.init.runtime || !state.init.runtime.ready) {
+    // Faltan los componentes pesados (primer uso tras instalar): pantalla de instalación
+    openSetup();
+    return;
+  }
   loadSystem();
   if (!state.cfg.has_token) setTimeout(() => toast("Tip: configura el token para separar hablantes", 3500), 800);
 }
@@ -622,7 +738,8 @@ function installMock() {
     pick_folder: async () => ({ ...cfg }), open_folder: async () => true,
     set_output_next_to_source: async () => { cfg.output_folder = ""; return { ...cfg }; },
     get_init: async () => ({
-      version: "0.1.0-mock", frameless: true, config: { ...cfg },
+      version: "0.1.0-mock", frameless: true, config: { ...cfg }, installed: true, gpu_name: "NVIDIA GeForce RTX 4060",
+      runtime: location.search.includes("setup") ? { ready: false, torch: false, whisperx: false, ffmpeg: false } : { ready: true, torch: true, whisperx: true, ffmpeg: true },
       models: [["tiny", "Muy rápido  | Precisión básica    | ~1 GB RAM"], ["base", "Rápido      | Precisión buena     | ~1 GB RAM"], ["small", "Moderado    | Precisión muy buena | ~2 GB RAM  ← recomendado"], ["medium", "Lento       | Precisión excelente | ~5 GB RAM"], ["large-v2", "Muy lento   | Precisión máxima    | ~10 GB RAM"], ["large-v3", "Muy lento   | Precisión máxima+   | ~10 GB RAM"]].map(([id, desc]) => ({ id, desc })),
       languages: [["auto", "Detectar"], ["es", "Español"], ["en", "Inglés"], ["pt", "Portugués"], ["fr", "Francés"]].map(([id, name]) => ({ id, name })),
       formats: [{ id: "txt", desc: "TXT" }, { id: "json", desc: "JSON" }, { id: "srt", desc: "SRT" }],
@@ -634,6 +751,25 @@ function installMock() {
     save_settings: async () => ({}), save_token: async () => ({ ok: true, config: { ...cfg } }), clear_token: async () => ({ ...cfg, has_token: false }),
     verify_token: async () => { await sleep(700); return { valid: true, user: "Diego1329", models: { "pyannote/speaker-diarization-community-1": true, "pyannote/speaker-diarization-3.1": true, "pyannote/segmentation-3.0": false } }; },
     open_url: () => {}, open_path: () => {}, reveal_path: () => {}, cancel: () => {},
+    cancel_setup: () => {}, restart_app: () => { location.search = ""; },
+    install_runtime: async () => {
+      (async () => {
+        const B = window.__bridge, tot = 5;
+        const emit = (step, label, pct, detail, line) => B.onSetup({ step, steps_total: tot, label, pct, detail, line });
+        emit(0, "Revisando tu equipo", null, "", "GPU NVIDIA detectada: NVIDIA GeForce RTX 4060. Se instalará PyTorch con CUDA.");
+        await sleep(800);
+        emit(1, "Descargando PyTorch", null, "", "Collecting torch==2.8.0");
+        for (let p = 0; p <= 100; p += 2) { emit(1, "Descargando PyTorch", p, "torch-2.8.0+cu128-cp312-win_amd64.whl (3.2 GB)", p === 0 ? "Downloading torch-2.8.0+cu128-cp312-win_amd64.whl (3.2 GB)" : null); await sleep(60); }
+        emit(2, "Instalando el motor", null, "", "Installing collected packages: whisperx, pyannote-audio…");
+        await sleep(1500);
+        emit(3, "Descargando FFmpeg", 40, "ffmpeg (40 de 100 MB)", "Descargando FFmpeg…");
+        await sleep(1200);
+        emit(4, "Comprobando", null, "", "Comprobando la instalación…");
+        await sleep(1200);
+        B.onSetupDone({ cuda: true });
+      })();
+      return { ok: true };
+    },
     win_minimize: () => {}, win_toggle_maximize: () => {}, win_close: () => {},
     start: async () => {
       (async () => {

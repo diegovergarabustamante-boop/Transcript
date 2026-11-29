@@ -19,6 +19,18 @@ from pathlib import Path
 
 import engine
 
+# Con pythonw.exe (sin consola) stdout/stderr son None y varias librerías fallan al escribir:
+# se redirigen a un archivo de registro (útil también para diagnosticar problemas).
+if sys.stdout is None or sys.stderr is None:
+    try:
+        _log = open(engine.DATA_DIR / "app.log", "a", encoding="utf-8", errors="replace", buffering=1)
+    except OSError:
+        _log = open(os.devnull, "w")
+    if sys.stdout is None:
+        sys.stdout = _log
+    if sys.stderr is None:
+        sys.stderr = _log
+
 # Busca un Python que tenga whisperx (el .venv del proyecto primero) y arregla el PATH
 engine.bootstrap()
 
@@ -82,6 +94,9 @@ class Api:
     def get_init(self):
         return {
             "version": APP_VERSION,
+            "runtime": engine.runtime_status(),
+            "installed": engine.IS_INSTALLED,
+            "gpu_name": engine.nvidia_gpu_name(),
             "frameless": not self._native_frame,
             "config": self._public_config(),
             "models": [{"id": m, "desc": d} for m, d in engine.MODELS],
@@ -270,6 +285,40 @@ class Api:
         finally:
             reporter.stop()
             self._busy = False
+
+    # ── Instalación del entorno (primer uso) ────────────────────────────────
+    def install_runtime(self):
+        if self._busy:
+            return {"ok": False, "error": "Hay una tarea en curso."}
+        self._cancel.clear()
+        self._busy = True
+        threading.Thread(target=self._setup_worker, daemon=True).start()
+        return {"ok": True}
+
+    def cancel_setup(self):
+        self._cancel.set()
+        return True
+
+    def _setup_worker(self):
+        try:
+            res = engine.install_runtime(lambda info: self._push("onSetup", info), self._cancel)
+            self._push("onSetupDone", res)
+        except engine.CancelledError:
+            self._push("onSetupCancelled", True)
+        except Exception as exc:  # noqa: BLE001
+            self._push("onSetupError", f"{exc}"[:2000])
+        finally:
+            self._busy = False
+
+    def restart_app(self):
+        """Abre otra instancia de la app (ya con todo instalado) y cierra esta."""
+        exe = sys.executable
+        if os.name == "nt":
+            pyw = Path(exe).with_name("pythonw.exe")
+            exe = str(pyw if pyw.exists() else exe)
+        subprocess.Popen([exe, str(Path(__file__).resolve())], cwd=str(Path(__file__).resolve().parent),
+                         close_fds=True)
+        self._window.destroy()
 
     # ── Controles de ventana (barra de título propia) ───────────────────────
     def win_minimize(self):
