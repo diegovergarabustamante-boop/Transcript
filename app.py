@@ -241,13 +241,36 @@ class Api:
             return {"valid": False, "user": None, "models": {}, "error": "No hay token."}
         return engine.verify_hf_token(token)
 
-    # ── Transcripción ──────────────────────────────────────────────────────
+    # ── Transcripción (uno o cola de varios) ───────────────────────────────
+    def estimate_batch(self, paths: list):
+        """Estimación de tiempos para 1..N archivos con la config actual."""
+        if not paths:
+            return {"ok": False, "error": "No hay archivos.", "items": [], "total_seconds": 0, "count": 0}
+        clean = []
+        for p in paths:
+            info = self.file_info(p)
+            if "error" in info:
+                return {"ok": False, "error": info["error"], "items": [], "total_seconds": 0, "count": 0}
+            clean.append(info["path"])
+        batch = engine.estimate_batch(clean, dict(self._config))
+        batch["ok"] = True
+        return batch
+
     def start(self, path: str, settings: dict):
+        """Compat: un solo archivo → cola de 1."""
+        return self.start_batch([path], settings)
+
+    def start_batch(self, paths: list, settings: dict):
         if self._busy:
             return {"ok": False, "error": "Ya hay una transcripción en curso."}
-        info = self.file_info(path)
-        if "error" in info:
-            return {"ok": False, "error": info["error"]}
+        if not paths:
+            return {"ok": False, "error": "No hay archivos seleccionados."}
+        infos = []
+        for p in paths:
+            info = self.file_info(p)
+            if "error" in info:
+                return {"ok": False, "error": info["error"]}
+            infos.append(info)
         if not engine.check_ffmpeg():
             return {"ok": False, "error": "FFmpeg no está instalado. Instálalo con:  "
                                           "winget install --id Gyan.FFmpeg -e"}
@@ -255,41 +278,109 @@ class Api:
 
         self._cancel.clear()
         self._busy = True
-        threading.Thread(target=self._worker, args=(path,), daemon=True).start()
-        return {"ok": True}
+        threading.Thread(target=self._batch_worker, args=(infos,), daemon=True).start()
+        return {"ok": True, "count": len(infos)}
 
     def cancel(self):
         self._cancel.set()
         return True
 
-    def _worker(self, path: str):
-        def emit(info: dict):
-            info["text"] = engine.describe_progress(info)  # frase lista para el registro
-            self._push("onProgress", info)
-
-        reporter = engine.ProgressReporter(
-            emit=emit,
-            interval=1.0,
-            cancel_event=self._cancel,
+    def _batch_worker(self, infos: list):
+        total = len(infos)
+        results = []
+        batch_t0 = time.time()
+        # Estimación del lote (para ETA global); se recalcula al avanzar
+        remaining_est = engine.estimate_batch(
+            [i["path"] for i in infos], dict(self._config)
         )
-        try:
-            job = engine.run_job(
-                path, dict(self._config), reporter=reporter,
-                log=lambda msg: self._push("onLog", msg),
+        remaining_by_path = {it["path"]: it for it in remaining_est.get("items") or []}
+
+        for idx, info in enumerate(infos):
+            if self._cancel.is_set():
+                self._push("onCancelled", {"batch": True, "done": len(results), "total": total})
+                self._busy = False
+                return
+
+            plan = remaining_by_path.get(info["path"]) or engine.estimate_job(
+                info["path"], dict(self._config)
             )
-            self._push("onDone", {
-                "output_path": job["output_path"],
-                "groups": job["groups"],
-                "speakers": job["speakers"],
-                "elapsed": reporter.snapshot()["elapsed"],
+            rest_after = sum(
+                (remaining_by_path.get(infos[j]["path"]) or {}).get("total_seconds", 0)
+                for j in range(idx + 1, total)
+            )
+            self._push("onBatchFile", {
+                "index": idx,
+                "total": total,
+                "path": info["path"],
+                "name": info["name"],
+                "size_mb": info.get("size_mb"),
+                "estimate": plan,
+                "batch_eta": (plan.get("total_seconds") or 0) + rest_after,
+                "batch_elapsed": time.time() - batch_t0,
             })
-        except engine.CancelledError:
-            self._push("onCancelled", True)
-        except Exception as exc:  # noqa: BLE001
-            self._push("onError", f"{type(exc).__name__}: {exc}"[:1500])
-        finally:
-            reporter.stop()
-            self._busy = False
+
+            def emit(prog: dict, _idx=idx, _total=total, _rest=rest_after, _plan=plan):
+                prog["text"] = engine.describe_progress(prog)
+                prog["batch_index"] = _idx
+                prog["batch_total"] = _total
+                # ETA del lote = lo que queda del archivo actual + archivos pendientes
+                job_left = prog.get("eta_job")
+                if job_left is None:
+                    job_left = max(0.0, (_plan.get("total_seconds") or 0) - (prog.get("elapsed") or 0))
+                prog["eta_batch"] = job_left + _rest
+                self._push("onProgress", prog)
+
+            reporter = engine.ProgressReporter(
+                emit=emit, interval=1.0, cancel_event=self._cancel, plan=plan,
+            )
+            try:
+                job = engine.run_job(
+                    info["path"], dict(self._config), reporter=reporter, plan=plan,
+                    log=lambda msg: self._push("onLog", msg),
+                )
+                item = {
+                    "ok": True,
+                    "path": info["path"],
+                    "name": info["name"],
+                    "output_path": job["output_path"],
+                    "groups": job["groups"],
+                    "speakers": job["speakers"],
+                    "elapsed": job.get("elapsed") or reporter.snapshot()["elapsed"],
+                }
+                results.append(item)
+                self._push("onFileDone", item)
+            except engine.CancelledError:
+                reporter.stop()
+                self._push("onCancelled", {"batch": True, "done": len(results), "total": total})
+                self._busy = False
+                return
+            except Exception as exc:  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"[:1500]
+                results.append({
+                    "ok": False, "path": info["path"], "name": info["name"], "error": err,
+                })
+                self._push("onFileError", {
+                    "index": idx, "total": total, "name": info["name"], "error": err,
+                })
+                # Si es un solo archivo, comportamiento clásico: parar con error
+                if total == 1:
+                    self._push("onError", err)
+                    reporter.stop()
+                    self._busy = False
+                    return
+                # En lote: registrar y seguir con el siguiente
+                self._push("onLog", f"✗ Error en {info['name']}: {err.splitlines()[0]}")
+            finally:
+                reporter.stop()
+
+        self._push("onBatchDone", {
+            "results": results,
+            "elapsed": time.time() - batch_t0,
+            "ok_count": sum(1 for r in results if r.get("ok")),
+            "fail_count": sum(1 for r in results if not r.get("ok")),
+            "total": total,
+        })
+        self._busy = False
 
     # ── Instalación del entorno (primer uso) ────────────────────────────────
     def install_runtime(self):

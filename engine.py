@@ -26,7 +26,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 
 # Versión de la app (única fuente de verdad; el instalador la lee de aquí)
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 
 # Releases en GitHub: la app consulta la última y se actualiza sola
 GITHUB_OWNER = "diegovergarabustamante-boop"
@@ -55,6 +55,23 @@ except OSError:
 
 TOKEN_FILE = DATA_DIR / ".hf_token"
 CONFIG_FILE = DATA_DIR / ".transcriber_config.json"
+TIMING_FILE = DATA_DIR / ".timing_stats.json"
+
+# Fracción del tiempo total por etapa (audio → ASR → alinear → hablantes)
+STAGE_FRAC_SPK = (0.05, 0.48, 0.12, 0.35)
+STAGE_FRAC_NO_SPK = (0.06, 0.78, 0.16)
+STAGE_LABELS = ("Audio", "Transcribir", "Alinear", "Hablantes")
+
+# Segundos de proceso por segundo de audio (RTF) — arranque sin historial
+# CUDA ≈ tiempo real × factor; CPU mucho más lento
+_DEFAULT_RTF_CUDA = {
+    "tiny": 0.06, "base": 0.10, "small": 0.18, "medium": 0.40,
+    "large-v2": 0.70, "large-v3": 0.75,
+}
+_DEFAULT_RTF_CPU = {
+    "tiny": 0.45, "base": 0.80, "small": 1.6, "medium": 4.0,
+    "large-v2": 8.0, "large-v3": 9.0,
+}
 
 # FFmpeg descargado por la propia app (instalada) o puesto junto al proyecto (desarrollo)
 FFMPEG_DIR = (INSTALL_ROOT if IS_INSTALLED else APP_DIR) / "ffmpeg"
@@ -968,7 +985,7 @@ def _models_cache_bytes() -> int:
 def fmt_eta(seconds) -> str:
     if seconds is None:
         return ""
-    seconds = int(seconds)
+    seconds = max(0, int(round(seconds)))
     if seconds < 60:
         return f"{seconds} s"
     if seconds < 3600:
@@ -976,15 +993,183 @@ def fmt_eta(seconds) -> str:
     return f"{seconds // 3600} h {(seconds % 3600) // 60:02d} min"
 
 
+def probe_duration_seconds(path) -> float | None:
+    """Duración del medio en segundos (ffprobe o ffmpeg). None si no se pudo."""
+    path = str(path)
+    kwargs = {"capture_output": True, "text": True, "timeout": 60}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    # 1) ffprobe
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            **kwargs,
+        )
+        if r.returncode == 0:
+            val = float((r.stdout or "").strip().splitlines()[0])
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    # 2) ffmpeg -i (la duración sale por stderr)
+    try:
+        import re
+        r = subprocess.run(["ffmpeg", "-i", path], **kwargs)
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr or "")
+        if m:
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    except Exception:
+        pass
+    return None
+
+
+def _torch_cuda_available() -> bool:
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+def _load_timing_stats() -> dict:
+    if not TIMING_FILE.exists():
+        return {}
+    try:
+        return json.loads(TIMING_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_timing_stats(stats: dict):
+    try:
+        TIMING_FILE.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _timing_key(model: str, cuda: bool, has_speakers: bool) -> str:
+    return f"{'cuda' if cuda else 'cpu'}|{model}|{'spk' if has_speakers else 'nospk'}"
+
+
+def _default_rtf(model: str, cuda: bool) -> float:
+    table = _DEFAULT_RTF_CUDA if cuda else _DEFAULT_RTF_CPU
+    return table.get(model, table.get("small", 0.2 if cuda else 1.6))
+
+
+def estimate_job(path, config: dict, cuda: bool = None) -> dict:
+    """
+    Estimación previa de tiempos por etapa y total.
+    Devuelve:
+      {audio_seconds, total_seconds, stages:[{index,label,seconds}], device,
+       has_speakers, from_history, path, name}
+    """
+    path = Path(path)
+    if cuda is None:
+        cuda = _torch_cuda_available() or bool(nvidia_gpu_name())
+        # Si hay GPU pero torch solo CPU, nvidia_gpu_name es True y cuda torch False:
+        # preferir la realidad de torch si ya está instalado
+        try:
+            import torch
+            cuda = bool(torch.cuda.is_available())
+        except Exception:
+            pass
+
+    has_spk = bool(config.get("hf_token"))
+    model = config.get("model") or "small"
+    fracs = STAGE_FRAC_SPK if has_spk else STAGE_FRAC_NO_SPK
+    labels = STAGE_LABELS if has_spk else STAGE_LABELS[:3]
+
+    audio_s = probe_duration_seconds(path)
+    if audio_s is None or audio_s <= 0:
+        # Fallback grosero por tamaño (vídeo ~3 MB/min, audio ~1 MB/min)
+        try:
+            mb = path.stat().st_size / 1_048_576
+        except OSError:
+            mb = 50
+        audio_s = max(30.0, mb * (20 if path.suffix.lower() in VIDEO_EXTENSIONS else 60))
+
+    key = _timing_key(model, cuda, has_spk)
+    stats = _load_timing_stats().get(key) or {}
+    from_history = bool(stats.get("n"))
+    rtf = float(stats["rtf"]) if from_history else _default_rtf(model, cuda)
+    # Overhead fijo: cargar modelos la 1.ª vez / entre archivos
+    overhead = 25.0 if cuda else 40.0
+    if from_history and stats.get("n", 0) >= 2:
+        overhead = 12.0 if cuda else 20.0
+
+    total = overhead + audio_s * rtf
+    stages = []
+    for i, (lab, frac) in enumerate(zip(labels, fracs)):
+        stages.append({"index": i, "label": lab, "seconds": max(3.0, total * frac)})
+    # Renormalizar por si el redondeo se desvía
+    ssum = sum(s["seconds"] for s in stages) or 1.0
+    for s in stages:
+        s["seconds"] = s["seconds"] / ssum * total
+
+    return {
+        "path": str(path),
+        "name": path.name,
+        "audio_seconds": round(audio_s, 1),
+        "total_seconds": round(total, 1),
+        "stages": stages,
+        "device": "cuda" if cuda else "cpu",
+        "has_speakers": has_spk,
+        "from_history": from_history,
+        "model": model,
+    }
+
+
+def estimate_batch(paths: list, config: dict, cuda: bool = None) -> dict:
+    """Suma estimaciones de varios archivos (cola secuencial)."""
+    if cuda is None:
+        try:
+            import torch
+            cuda = bool(torch.cuda.is_available())
+        except Exception:
+            cuda = bool(nvidia_gpu_name())
+    items = [estimate_job(p, config, cuda=cuda) for p in paths]
+    return {
+        "items": items,
+        "total_seconds": round(sum(i["total_seconds"] for i in items), 1),
+        "count": len(items),
+        "device": "cuda" if cuda else "cpu",
+    }
+
+
+def record_job_timing(config: dict, cuda: bool, audio_seconds: float, elapsed: float):
+    """Actualiza el RTF medio observado para mejorar próximas estimaciones."""
+    if not audio_seconds or audio_seconds < 5 or elapsed < 5:
+        return
+    # Quitar ~overhead del RTF para no sesgar
+    overhead = 15.0
+    work = max(elapsed - overhead, elapsed * 0.7)
+    rtf = work / audio_seconds
+    # Acotar valores absurdos
+    lo, hi = (0.02, 3.0) if cuda else (0.1, 20.0)
+    rtf = max(lo, min(hi, rtf))
+    key = _timing_key(config.get("model") or "small", cuda, bool(config.get("hf_token")))
+    stats = _load_timing_stats()
+    prev = stats.get(key) or {"rtf": rtf, "n": 0}
+    n = int(prev.get("n") or 0)
+    blended = (float(prev.get("rtf") or rtf) * n + rtf) / (n + 1)
+    stats[key] = {"rtf": round(blended, 4), "n": n + 1, "last_elapsed": round(elapsed, 1),
+                  "last_audio": round(audio_seconds, 1)}
+    _save_timing_stats(stats)
+
+
 def describe_progress(info: dict) -> str:
     """Frase descriptiva del estado actual (la usan la consola y la interfaz)."""
     parts = [info["stage"]]
     if info["pct"] is not None:
         parts.append(f"{info['pct']:.0f}%")
-        if info.get("eta") is not None:
-            parts.append(f"faltan ~{fmt_eta(info['eta'])}")
     else:
         parts.append("trabajando…")
+    eta = info.get("eta_stage") if info.get("eta_stage") is not None else info.get("eta")
+    if eta is not None:
+        parts.append(f"faltan ~{fmt_eta(eta)}")
+    if info.get("eta_job") is not None:
+        parts.append(f"archivo ~{fmt_eta(info['eta_job'])}")
     if info.get("download_mb"):
         parts.append(f"descargados {info['download_mb']:.0f} MB de modelos")
     parts.append(f"{_fmt_clock(info['stage_elapsed'])} en esta etapa")
@@ -1002,13 +1187,13 @@ class ProgressReporter:
     que cambia de etapa. Corre en un hilo aparte, así sigue avisando aunque la
     etapa sea larga (sirve para comprobar que el proceso no está colgado).
 
-    `info` = {stage, stage_index, stage_total, pct (None|0-100), elapsed, stage_elapsed}
+    `info` incluye eta_stage / eta_job si hay un plan de estimación.
 
     También permite cancelar: si `cancel_event` se activa, el siguiente
     `update()` / `stage()` lanza CancelledError y detiene el trabajo.
     """
 
-    def __init__(self, emit=console_emit, interval: float = 15.0, cancel_event=None):
+    def __init__(self, emit=console_emit, interval: float = 15.0, cancel_event=None, plan: dict = None):
         self.emit = emit
         self.interval = interval
         self.cancel_event = cancel_event
@@ -1021,8 +1206,21 @@ class ProgressReporter:
         self._stage_t0 = self._t0
         self._pct = None
         self._cache0 = 0          # tamaño de la caché de modelos al empezar la etapa
+        self._plan = plan or {}
+        self._stage_budgets = {
+            int(s["index"]): float(s["seconds"])
+            for s in (self._plan.get("stages") or [])
+        }
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def set_plan(self, plan: dict):
+        with self._lock:
+            self._plan = plan or {}
+            self._stage_budgets = {
+                int(s["index"]): float(s["seconds"])
+                for s in (self._plan.get("stages") or [])
+            }
 
     def _check_cancel(self):
         if self.cancel_event is not None and self.cancel_event.is_set():
@@ -1049,21 +1247,57 @@ class ProgressReporter:
             self._pct = 100.0
         self._emit()
 
+    def _etas(self, stage_index: int, stage_elapsed: float, pct) -> tuple:
+        """(eta_stage, eta_job) en segundos."""
+        budget = self._stage_budgets.get(stage_index)
+        eta_from_pct = None
+        if pct is not None and 3.0 <= pct < 100.0:
+            eta_from_pct = stage_elapsed * (100.0 - pct) / pct
+
+        if eta_from_pct is not None and budget is not None:
+            # Mezcla: el % manda cuando hay avance claro
+            w = min(1.0, (pct - 3.0) / 40.0)
+            eta_stage = (1 - w) * max(0.0, budget - stage_elapsed) + w * eta_from_pct
+        elif eta_from_pct is not None:
+            eta_stage = eta_from_pct
+        elif budget is not None:
+            eta_stage = max(0.0, budget - stage_elapsed)
+            # Si ya nos pasamos del presupuesto, no fingir 0: dar un colchón
+            if stage_elapsed > budget:
+                eta_stage = max(8.0, stage_elapsed * 0.15)
+        else:
+            eta_stage = None
+
+        future = sum(
+            sec for idx, sec in self._stage_budgets.items() if idx > stage_index
+        )
+        eta_job = (eta_stage if eta_stage is not None else 0.0) + future
+        if eta_stage is None and not self._stage_budgets:
+            eta_job = None
+        return eta_stage, eta_job
+
     def snapshot(self) -> dict:
         with self._lock:
             now = time.time()
             stage_elapsed = now - self._stage_t0
             pct = self._pct
             stage, cache0 = self._stage, self._cache0
+            idx = self._stage_index
+            eta_stage, eta_job = self._etas(idx, stage_elapsed, pct)
+            plan_total = self._plan.get("total_seconds")
             info = {
                 "stage": stage,
-                "stage_index": self._stage_index,
+                "stage_index": idx,
                 "stage_total": self._stage_total,
                 "pct": pct,
                 "elapsed": now - self._t0,
                 "stage_elapsed": stage_elapsed,
-                # Tiempo restante estimado de la etapa (solo con suficiente avance)
-                "eta": (stage_elapsed * (100.0 - pct) / pct) if pct and 3.0 <= pct < 100.0 else None,
+                "eta": eta_stage,           # compat
+                "eta_stage": eta_stage,
+                "eta_job": eta_job,
+                "plan_total": plan_total,
+                "audio_seconds": self._plan.get("audio_seconds"),
+                "stage_budget": self._stage_budgets.get(idx),
                 "download_mb": None,
             }
         # Mientras se cargan modelos, mostrar cuánto se ha descargado (fuera del lock)
@@ -1353,21 +1587,26 @@ def format_output(segments: list, fmt: str) -> str:
 # Trabajo completo: archivo → texto
 # ─────────────────────────────────────────────────────────────────────────────
 
-def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=print) -> dict:
+def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=print,
+            plan: dict = None) -> dict:
     """
     Extrae el audio (si hace falta), transcribe, identifica hablantes y guarda el
     resultado en la carpeta de salida (`output_folder`; vacío = junto al original).
     Nunca pisa un archivo existente: agrega " (2)", " (3)"… al nombre.
 
-    Devuelve {"output_path", "content", "segments", "groups", "speakers"}.
+    Devuelve {"output_path", "content", "segments", "groups", "speakers",
+              "elapsed", "audio_seconds", "estimate"}.
     Lanza RuntimeError (error legible) o CancelledError.
     """
     import tempfile
 
     input_path = Path(input_path)
+    plan = plan or estimate_job(input_path, config)
     own_reporter = reporter is None
     if own_reporter:
-        reporter = ProgressReporter()
+        reporter = ProgressReporter(plan=plan)
+    else:
+        reporter.set_plan(plan)
 
     out_dir = output_dir_for(input_path, config)
     try:
@@ -1377,18 +1616,24 @@ def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=pri
     output_path = unique_path(out_dir / (input_path.stem + EXT_MAP[config["format"]]))
 
     size_mb = input_path.stat().st_size / 1_048_576
-    log(f"Archivo: {input_path.name} ({size_mb:.1f} MB)")
+    audio_s = plan.get("audio_seconds") or 0
+    log(f"Archivo: {input_path.name} ({size_mb:.1f} MB"
+        + (f", ~{fmt_eta(audio_s)} de audio" if audio_s else "") + ")")
     log(f"La transcripción se guardará en: {output_path}")
+    hist = "basada en tus trabajos anteriores" if plan.get("from_history") else "estimación inicial"
+    log(f"Tiempo estimado ({plan.get('device', '?').upper()}, {hist}): "
+        f"~{fmt_eta(plan.get('total_seconds'))} total — "
+        + ", ".join(f"{s['label']} ~{fmt_eta(s['seconds'])}" for s in plan.get("stages") or []))
 
     temp_audio = None
     t_job = time.time()
+    cuda_used = False
     try:
         suffix = input_path.suffix.lower()
         if suffix != ".wav":  # todo lo que no sea WAV se convierte a WAV 16 kHz mono
             what = "Extrayendo audio de" if suffix in VIDEO_EXTENSIONS else "Convirtiendo a WAV"
             reporter.stage(f"{what} '{input_path.name}'", 0)
             log(f"{what} '{input_path.name}' con FFmpeg…")
-            # El audio temporal va a la carpeta temporal del sistema, no junto al archivo
             fd, temp_audio = tempfile.mkstemp(prefix="transcriptor_", suffix=".wav")
             os.close(fd)
             t = time.time()
@@ -1399,6 +1644,11 @@ def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=pri
             audio_path = str(input_path)
 
         result = transcribe_and_diarize(audio_path, config, reporter, log)
+        try:
+            import torch
+            cuda_used = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_used = plan.get("device") == "cuda"
     finally:
         if temp_audio and os.path.exists(temp_audio):
             try:
@@ -1408,10 +1658,12 @@ def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=pri
         if own_reporter:
             reporter.stop()
 
+    elapsed = time.time() - t_job
     segments = result.get("segments", [])
     content = format_output(segments, config["format"])
     output_path.write_text(content, encoding="utf-8")
-    log(f"✓ Guardado en {output_path}  (total {fmt_eta(time.time() - t_job)})")
+    log(f"✓ Guardado en {output_path}  (total {fmt_eta(elapsed)})")
+    record_job_timing(config, cuda_used, float(audio_s or 0), elapsed)
 
     return {
         "output_path": str(output_path),
@@ -1419,4 +1671,7 @@ def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=pri
         "segments": segments,
         "groups": group_segments(segments),
         "speakers": sorted({s.get("speaker") for s in segments if s.get("speaker")}),
+        "elapsed": elapsed,
+        "audio_seconds": audio_s,
+        "estimate": plan,
     }

@@ -86,6 +86,8 @@
             <div class="lib-head">
               <div class="lib-title">Archivos de la carpeta <span class="count" id="libCount"></span></div>
               <input class="search" id="libSearch" type="search" placeholder="Buscar…" autocomplete="off">
+              <button class="btn sm ghost" id="btnSelAll" title="Seleccionar todos los visibles">Todos</button>
+              <button class="btn sm ghost" id="btnSelNone" title="Quitar selección">Ninguno</button>
               <button class="btn sm ghost" id="btnRefresh" title="Actualizar lista">⟳</button>
             </div>
             <div class="lib-list" id="libList"></div>
@@ -97,9 +99,10 @@
 
           <button class="btn primary" id="btnStart" disabled>
             <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13a1 1 0 001.5.86l10.5-6.5a1 1 0 000-1.72L9.5 4.64A1 1 0 008 5.5z"/></svg>
-            Iniciar transcripción
+            <span id="btnStartLabel">Iniciar transcripción</span>
           </button>
-          <div class="start-hint" id="selHint">Elige un archivo de la lista para empezar</div>
+          <div class="start-hint" id="selHint">Marca uno o varios archivos de la lista para empezar</div>
+          <div class="start-hint" id="etaHint"></div>
           <div class="start-hint" id="startHint"></div>
         </div>
 
@@ -157,10 +160,12 @@
           <div class="stage-info">
             <h2 id="stageTitle">Preparando…</h2>
             <div class="sub" id="stageSub"></div>
+            <div class="batch-line" id="batchLine" hidden></div>
             <div class="stat-row">
               <div class="stat"><div class="k">Transcurrido</div><div class="v" id="elapsed">00:00</div></div>
-              <div class="stat"><div class="k">Etapa actual</div><div class="v" id="stagePct">—</div></div>
-              <div class="stat"><div class="k">En esta etapa</div><div class="v" id="stageElapsed">00:00</div></div>
+              <div class="stat"><div class="k">Falta etapa</div><div class="v" id="etaStage">—</div></div>
+              <div class="stat"><div class="k">Falta archivo</div><div class="v" id="etaJob">—</div></div>
+              <div class="stat" id="etaBatchStat" hidden><div class="k">Falta lote</div><div class="v" id="etaBatch">—</div></div>
             </div>
             <div class="stage-bar idle" id="stageBar"><div></div></div>
           </div>
@@ -201,6 +206,24 @@
         </div>
         <div class="legend" id="legend"></div>
         <div class="card transcript" id="transcript"></div>
+      </div>
+    </section>
+
+    <!-- ═══════════════ RESULTADO LOTE ═══════════════ -->
+    <section class="view" id="viewBatch">
+      <div class="result">
+        <div class="card res-head">
+          <div class="res-ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+          <div class="res-title">
+            <h2 id="batchResTitle">Lote completado</h2>
+            <p id="batchResSub"></p>
+          </div>
+          <div class="res-actions">
+            <button class="btn sm" id="btnBatchOpenOut">Abrir carpeta de salida</button>
+            <button class="btn sm primary" id="btnBatchNew" style="font-size:12.5px;padding:7px 14px">Volver al inicio</button>
+          </div>
+        </div>
+        <div class="card batch-list" id="batchList"></div>
       </div>
     </section>
 

@@ -16,6 +16,7 @@ const state = {
   init: null,
   cfg: null,
   file: null,
+  selected: new Map(), // path -> {path,name,size_mb,kind}
   system: null,
   running: false,
   lastStage: -1,
@@ -24,6 +25,9 @@ const state = {
   resultGroups: [],
   update: null,       // info de check_for_update
   updating: false,
+  batch: null,        // {index,total,name,...}
+  estimate: null,     // último estimate_batch
+  stagePlan: null,    // stages del archivo en curso
 };
 
 let api = null;
@@ -135,24 +139,117 @@ async function persist() {
   state.cfg.max_speakers = s.max_speakers ? +s.max_speakers : null;
   try { await api.save_settings(s); } catch (e) { /* ignorar */ }
   updateHint();
+  refreshEtaHint();
 }
 
-/* ─────────────────────────── archivo ─────────────────────────── */
-function setFile(info) {
-  if (!info) return;
-  if (info.error) { toast(info.error, 4000); return; }
-  state.file = info;
+/* ─────────────────────────── selección (uno o varios) ─────────────────────────── */
+function selectedList() {
+  return [...state.selected.values()];
+}
+function setSelection(infos) {
+  state.selected.clear();
+  (infos || []).forEach((info) => {
+    if (!info || info.error) return;
+    state.selected.set(info.path, {
+      path: info.path, name: info.name, size_mb: info.size_mb, kind: info.kind,
+    });
+  });
+  state.file = selectedList()[0] || null;
+  renderSelection();
+  markSelected();
+  refreshEtaHint();
+}
+function toggleSelect(info, { exclusive = false } = {}) {
+  if (!info || info.error) {
+    if (info && info.error) toast(info.error, 4000);
+    return;
+  }
+  if (exclusive) {
+    state.selected.clear();
+    state.selected.set(info.path, info);
+  } else if (state.selected.has(info.path)) {
+    state.selected.delete(info.path);
+  } else {
+    state.selected.set(info.path, {
+      path: info.path, name: info.name, size_mb: info.size_mb, kind: info.kind,
+    });
+  }
+  state.file = selectedList()[0] || null;
+  renderSelection();
+  markSelected();
+  refreshEtaHint();
+}
+function renderSelection() {
+  const n = state.selected.size;
+  const btn = $("#btnStart");
+  const label = $("#btnStartLabel");
+  btn.disabled = n === 0;
+  label.textContent = n <= 1 ? "Iniciar transcripción" : `Transcribir ${n} archivos`;
   const sel = $("#selHint");
   sel.innerHTML = "";
+  if (n === 0) {
+    sel.textContent = "Marca uno o varios archivos de la lista para empezar";
+    return;
+  }
+  if (n === 1) {
+    const f = selectedList()[0];
+    const b = document.createElement("b");
+    b.textContent = f.name;
+    sel.append("Seleccionado: ", b, ` · ${f.size_mb} MB`);
+    return;
+  }
   const b = document.createElement("b");
-  b.textContent = info.name;
-  sel.append("Seleccionado: ", b, ` · ${info.size_mb} MB`);
-  $("#btnStart").disabled = false;
-  markSelected();
+  b.textContent = `${n} archivos`;
+  const mb = selectedList().reduce((a, x) => a + (x.size_mb || 0), 0);
+  sel.append("Seleccionados: ", b, ` · ${mb.toFixed(1)} MB · se procesarán uno tras otro`);
+}
+let _etaTimer = null;
+async function refreshEtaHint() {
+  clearTimeout(_etaTimer);
+  const el = $("#etaHint");
+  const paths = selectedList().map((x) => x.path);
+  if (!paths.length) {
+    el.textContent = "";
+    state.estimate = null;
+    return;
+  }
+  el.textContent = "Calculando tiempo estimado…";
+  _etaTimer = setTimeout(async () => {
+    try {
+      const est = await api.estimate_batch(paths);
+      if (!est.ok) { el.textContent = ""; return; }
+      state.estimate = est;
+      const parts = (est.items || []).map((it) =>
+        (est.count > 1 ? `${it.name}: ` : "") + `~${fmtEta(it.total_seconds)}`
+      );
+      const hist = (est.items || []).some((i) => i.from_history)
+        ? " · ajustado con tus trabajos anteriores"
+        : " · estimación inicial (mejora tras cada transcripción)";
+      el.textContent = est.count === 1
+        ? `Tiempo estimado: ~${fmtEta(est.total_seconds)} (${stageEtaSummary(est.items[0])})${hist}`
+        : `Lote (~${fmtEta(est.total_seconds)} total): ${parts.slice(0, 4).join(" · ")}${parts.length > 4 ? "…" : ""}${hist}`;
+    } catch {
+      el.textContent = "";
+    }
+  }, 280);
+}
+function stageEtaSummary(item) {
+  if (!item || !item.stages) return "";
+  return item.stages.map((s) => `${s.label} ~${fmtEta(s.seconds)}`).join(" · ");
+}
+function fmtEta(seconds) {
+  if (seconds == null || Number.isNaN(seconds)) return "—";
+  seconds = Math.max(0, Math.round(seconds));
+  if (seconds < 60) return `${seconds} s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ${String(seconds % 60).padStart(2, "0")} s`;
+  return `${Math.floor(seconds / 3600)} h ${String(Math.floor((seconds % 3600) / 60)).padStart(2, "0")} min`;
 }
 async function pickFile() {
   const info = await api.pick_file();
-  setFile(info);
+  if (!info) return;
+  if (info.error) { toast(info.error, 4000); return; }
+  // Archivo suelto: selección exclusiva
+  setSelection([info]);
 }
 
 /* ─────────────────────────── carpetas y biblioteca ─────────────────────────── */
@@ -177,7 +274,15 @@ async function loadLibrary() {
   const res = await api.list_media();
   libItems = res.items || [];
   state.libError = res.error;
+  // Quitar de la selección archivos que ya no están en la carpeta
+  const alive = new Set(libItems.map((i) => i.path));
+  for (const p of [...state.selected.keys()]) {
+    if (!alive.has(p)) state.selected.delete(p);
+  }
+  state.file = selectedList()[0] || null;
   renderLibrary();
+  renderSelection();
+  refreshEtaHint();
 }
 function renderLibrary() {
   const list = $("#libList");
@@ -202,19 +307,43 @@ function renderLibrary() {
   }
   items.forEach((it) => {
     const row = document.createElement("div");
-    row.className = "item" + (state.file && state.file.path === it.path ? " sel" : "");
+    const on = state.selected.has(it.path);
+    row.className = "item" + (on ? " sel" : "");
     row.dataset.path = it.path;
-    row.innerHTML = `<div class="ic">${it.kind === "video" ? ICON_VIDEO : ICON_AUDIO}</div>
+    row.innerHTML = `<div class="chk">${ICON_CHECK}</div>
+      <div class="ic">${it.kind === "video" ? ICON_VIDEO : ICON_AUDIO}</div>
       <div class="nm"><b></b><small>${it.kind === "video" ? "VIDEO" : "AUDIO"} · ${it.size_mb} MB · ${fmtDate(it.mtime)}</small></div>
       ${it.done ? '<span class="badge done" title="Ya existe una transcripción de este archivo">✓ transcrito</span>' : ""}`;
     $("b", row).textContent = it.name;
-    row.onclick = () => setFile({ path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind });
-    row.ondblclick = () => { setFile({ path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind }); startJob(); };
+    const info = { path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind };
+    row.onclick = (e) => {
+      // Clic normal = alternar; Shift = solo este (exclusivo)
+      toggleSelect(info, { exclusive: e.shiftKey });
+    };
+    row.ondblclick = () => { setSelection([info]); startJob(); };
     list.appendChild(row);
   });
 }
 function markSelected() {
-  $$("#libList .item").forEach((r) => r.classList.toggle("sel", !!state.file && r.dataset.path === state.file.path));
+  $$("#libList .item").forEach((r) => r.classList.toggle("sel", state.selected.has(r.dataset.path)));
+}
+function selectAllVisible() {
+  const q = $("#libSearch").value.trim().toLowerCase();
+  const items = libItems.filter((i) => !q || i.name.toLowerCase().includes(q));
+  items.forEach((it) => state.selected.set(it.path, {
+    path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind,
+  }));
+  state.file = selectedList()[0] || null;
+  renderSelection();
+  markSelected();
+  refreshEtaHint();
+}
+function selectNone() {
+  state.selected.clear();
+  state.file = null;
+  renderSelection();
+  markSelected();
+  refreshEtaHint();
 }
 async function pickFolder(kind) {
   const cfg = await api.pick_folder(kind);
@@ -287,7 +416,7 @@ async function saveToken() {
     const r = await api.save_token(typed);
     if (!r.ok) { const b = $("#verifyBox"); b.className = "verify-box bad"; b.textContent = "✗ " + r.error; return; }
     state.cfg = { ...state.cfg, ...r.config };
-    renderToken(); updateHint();
+    renderToken(); updateHint(); refreshEtaHint();
   } else if (!state.cfg.has_token) {
     toast("Pega tu token primero");
     return;
@@ -297,14 +426,16 @@ async function saveToken() {
 }
 
 /* ─────────────────────────── transcripción ─────────────────────────── */
-function buildStepper() {
+function buildStepper(plan) {
   const el = $("#stepper");
   el.innerHTML = "";
+  state.stagePlan = (plan && plan.stages) || null;
   STAGES.forEach((name, i) => {
     const d = document.createElement("div");
     d.className = "step";
     d.id = "step" + i;
-    d.innerHTML = `<div class="b">${i + 1}</div><div><div class="t">${name}</div><div class="s">pendiente</div></div>`;
+    const budget = state.stagePlan && state.stagePlan[i] ? ` · ~${fmtEta(state.stagePlan[i].seconds)}` : "";
+    d.innerHTML = `<div class="b">${i + 1}</div><div><div class="t">${name}</div><div class="s">pendiente${budget}</div></div>`;
     el.appendChild(d);
   });
 }
@@ -314,7 +445,11 @@ function setStepStates(idx) {
     const skipped = i === 3 && !state.hasToken;
     d.className = "step" + (skipped ? " skipped" : i < idx ? " done" : i === idx ? " active" : "");
     $(".b", d).innerHTML = i < idx && !skipped ? ICON_CHECK : String(i + 1);
-    $(".s", d).textContent = skipped ? "omitido (sin token)" : i < idx ? "completado" : i === idx ? "en curso" : "pendiente";
+    const budget = state.stagePlan && state.stagePlan[i] ? ` · ~${fmtEta(state.stagePlan[i].seconds)}` : "";
+    $(".s", d).textContent = skipped ? "omitido (sin token)"
+      : i < idx ? "completado"
+      : i === idx ? `en curso${budget}`
+      : `pendiente${budget}`;
   });
 }
 
@@ -343,29 +478,40 @@ function logLine(msg, cls = "") {
 }
 
 async function startJob() {
-  if (!state.file) return;
+  const files = selectedList();
+  if (!files.length) return;
   await persist();
-  // Se prepara la vista ANTES de llamar a Python, para no perder los primeros eventos
   state.running = true;
   state.t0 = Date.now();
+  state.batchT0 = Date.now();
   state.lastStage = -1;
   state.lastStageName = null;
   state.lastTick = 0;
+  state.batch = { index: 0, total: files.length, name: files[0].name };
+  state.batchResults = [];
   $("#log").innerHTML = "";
   $("#errBox").classList.remove("show");
   $("#btnCancel").style.display = "";
+  $("#btnCancel").textContent = files.length > 1 ? "Cancelar lote" : "Cancelar transcripción";
   $("#liveDot").style.display = "";
   $("#elapsed").textContent = "00:00";
-  $("#stageElapsed").textContent = "00:00";
-  $("#stagePct").textContent = "—";
+  $("#etaStage").textContent = "—";
+  $("#etaJob").textContent = "—";
+  $("#etaBatch").textContent = "—";
+  $("#etaBatchStat").hidden = files.length <= 1;
+  $("#batchLine").hidden = files.length <= 1;
+  if (files.length > 1) {
+    $("#batchLine").textContent = `Cola: archivo 1 de ${files.length} · ${files[0].name}`;
+  }
   $("#stageTitle").textContent = "Preparando…";
-  $("#stageSub").textContent = state.file.name;
+  $("#stageSub").textContent = files[0].name;
   setRing(0, true);
-  buildStepper();
+  const est0 = state.estimate && state.estimate.items && state.estimate.items[0];
+  buildStepper(est0);
   setStepStates(0);
   showView("viewProgress");
 
-  const r = await api.start(state.file.path, currentSettings());
+  const r = await api.start_batch(files.map((f) => f.path), currentSettings());
   if (!r.ok) {
     state.running = false;
     showView("viewHome");
@@ -481,20 +627,56 @@ const bridge = {
     $("#btnSetupStart").style.display = "";
     $("#btnSetupStart").textContent = "Reintentar";
   },
+  onBatchFile(info) {
+    if (!state.running) return;
+    state.batch = info;
+    state.lastStage = -1;
+    state.lastStageName = null;
+    state.file = { path: info.path, name: info.name, size_mb: info.size_mb };
+    buildStepper(info.estimate);
+    setStepStates(0);
+    setRing(0, true);
+    $("#stageTitle").textContent = "Preparando…";
+    $("#stageSub").textContent = info.name;
+    $("#etaStage").textContent = info.estimate ? `~${fmtEta(info.estimate.stages?.[0]?.seconds)}` : "—";
+    $("#etaJob").textContent = info.estimate ? `~${fmtEta(info.estimate.total_seconds)}` : "—";
+    if (info.total > 1) {
+      $("#batchLine").hidden = false;
+      $("#etaBatchStat").hidden = false;
+      $("#batchLine").textContent =
+        `Cola: archivo ${info.index + 1} de ${info.total} · ${info.name}` +
+        (info.batch_eta != null ? ` · lote restante ~${fmtEta(info.batch_eta)}` : "");
+      $("#etaBatch").textContent = info.batch_eta != null ? `~${fmtEta(info.batch_eta)}` : "—";
+    }
+    logLine(`━━━ Archivo ${info.index + 1}/${info.total}: ${info.name} ━━━`, "stage");
+  },
   onProgress(info) {
     if (!state.running) return;
     const idx = info.stage_index || 0;
     const w = state.hasToken ? WEIGHTS_WITH_SPK : WEIGHTS_NO_SPK;
     const before = w.slice(0, idx).reduce((a, b) => a + b, 0);
     const stagePct = info.pct == null ? 0 : info.pct;
-    const total = Math.min(99, before + (w[idx] || 0) * (stagePct / 100));
+    let filePct = Math.min(99, before + (w[idx] || 0) * (stagePct / 100));
+    // En lote, combinar progreso del archivo con posición en la cola
+    const bTotal = info.batch_total || state.batch?.total || 1;
+    const bIdx = info.batch_index ?? state.batch?.index ?? 0;
+    const totalPct = bTotal > 1
+      ? Math.min(99, ((bIdx + filePct / 100) / bTotal) * 100)
+      : filePct;
 
-    setRing(total, false);
+    setRing(totalPct, false);
     $("#stageTitle").textContent = info.stage || "Preparando…";
-    $("#stageSub").textContent = `Etapa ${idx + 1} de ${state.hasToken ? 4 : 3} · ${state.file.name}`;
+    const fname = state.file?.name || "";
+    $("#stageSub").textContent = `Etapa ${idx + 1} de ${state.hasToken ? 4 : 3}` +
+      (info.pct != null ? ` · ${Math.round(info.pct)}%` : "") +
+      (fname ? ` · ${fname}` : "");
     $("#elapsed").textContent = clock(info.elapsed);
-    $("#stageElapsed").textContent = clock(info.stage_elapsed);
-    $("#stagePct").textContent = info.pct == null ? "…" : Math.round(info.pct) + "%";
+    $("#etaStage").textContent = info.eta_stage != null ? `~${fmtEta(info.eta_stage)}` : "…";
+    $("#etaJob").textContent = info.eta_job != null ? `~${fmtEta(info.eta_job)}` : "…";
+    if (bTotal > 1) {
+      $("#etaBatchStat").hidden = false;
+      $("#etaBatch").textContent = info.eta_batch != null ? `~${fmtEta(info.eta_batch)}` : "…";
+    }
     const sb = $("#stageBar");
     sb.classList.toggle("idle", info.pct == null);
     $("div", sb).style.width = (info.pct || 0) + "%";
@@ -503,29 +685,65 @@ const bridge = {
       state.lastStage = idx;
       setStepStates(idx);
     }
-    // Línea nueva al cambiar de sub-etapa (p. ej. "Cargando modelo" → "Transcribiendo")
     if (info.stage !== state.lastStageName) {
       state.lastStageName = info.stage;
       state.lastTick = Date.now();
       logLine(`▸ ${info.stage}`, "stage");
     } else if (Date.now() - (state.lastTick || 0) >= 5000) {
-      // Y cada 5 s un resumen del estado, para saber que sigue trabajando
       state.lastTick = Date.now();
       logLine(info.text || `${info.stage}…`, "tick");
     }
   },
   onLog(msg) { logLine(String(msg)); },
+  onFileDone(res) {
+    state.batchResults = state.batchResults || [];
+    state.batchResults.push(res);
+    logLine(`✓ Listo: ${res.name || ""} → ${res.output_path}`, "ok");
+  },
+  onFileError(info) {
+    logLine(`✗ ${info.name}: ${String(info.error).split("\n")[0]}`, "err");
+  },
   onDone(res) {
+    // Compat: un solo archivo vía API antigua (no debería llegar con start_batch)
     state.running = false;
     setRing(100, false);
     renderResult(res);
     showView("viewResult");
-    loadLibrary(); // para marcar el archivo como "✓ transcrito"
+    loadLibrary();
   },
-  onCancelled() {
+  onBatchDone(res) {
     state.running = false;
-    toast("Transcripción cancelada");
-    showView("viewHome");
+    setRing(100, false);
+    loadLibrary();
+    const ok = (res.results || []).filter((r) => r.ok);
+    const fail = (res.results || []).filter((r) => !r.ok);
+    if (res.total === 1 && ok.length === 1) {
+      renderResult(ok[0]);
+      showView("viewResult");
+      return;
+    }
+    renderBatchResult(res);
+    showView("viewBatch");
+    if (fail.length) toast(`Lote: ${ok.length} ok, ${fail.length} con error`, 4500);
+    else toast(`Lote de ${ok.length} archivos listo`, 3000);
+  },
+  onCancelled(info) {
+    state.running = false;
+    const n = info && info.done != null ? info.done : 0;
+    toast(n > 0 ? `Lote cancelado (${n} completado${n === 1 ? "" : "s"})` : "Transcripción cancelada");
+    if (n > 0 && state.batchResults && state.batchResults.length) {
+      renderBatchResult({
+        results: state.batchResults,
+        elapsed: (Date.now() - (state.batchT0 || Date.now())) / 1000,
+        ok_count: state.batchResults.length,
+        fail_count: 0,
+        total: info.total || state.batchResults.length,
+      });
+      showView("viewBatch");
+    } else {
+      showView("viewHome");
+    }
+    loadLibrary();
   },
   onError(msg) {
     state.running = false;
@@ -536,7 +754,12 @@ const bridge = {
     $("#ring").classList.remove("indeterminate");
     logLine("✗ " + msg.split("\n")[0], "err");
   },
-  onFileDropped(info) { setFile(info); showView("viewHome"); },
+  onFileDropped(info) {
+    if (!info) return;
+    if (info.error) { toast(info.error, 4000); return; }
+    setSelection([info]);
+    showView("viewHome");
+  },
   onUpdateCheck(info) {
     $("#btnCheckUpd").classList.remove("busy");
     if (!state.update) $("#updBtnText").textContent = "Buscar actualizaciones";
@@ -648,6 +871,32 @@ async function copyText() {
     document.execCommand("copy"); ta.remove();
   }
   toast("Texto copiado ✓");
+}
+
+function renderBatchResult(res) {
+  state.batchSummary = res;
+  const ok = res.ok_count ?? (res.results || []).filter((r) => r.ok).length;
+  const fail = res.fail_count ?? (res.results || []).filter((r) => !r.ok).length;
+  $("#batchResTitle").textContent = fail
+    ? `Lote terminado: ${ok} ok, ${fail} con error`
+    : `Lote completado · ${ok} archivo${ok === 1 ? "" : "s"}`;
+  $("#batchResSub").textContent = `Tiempo total ${clock(res.elapsed || 0)}`;
+  const box = $("#batchList");
+  box.innerHTML = "";
+  (res.results || []).forEach((r) => {
+    const row = document.createElement("div");
+    row.className = "batch-row";
+    row.innerHTML = `<div class="st ${r.ok ? "ok" : "bad"}">${r.ok ? "✓ OK" : "✗ Error"}</div>
+      <div class="nm"><b></b><small></small></div>
+      <button class="btn sm ghost" ${r.ok ? "" : "disabled"}>Abrir</button>`;
+    $("b", row).textContent = r.name || "";
+    $("small", row).textContent = r.ok ? (r.output_path || "") : (r.error || "").split("\n")[0];
+    const b = $("button", row);
+    if (r.ok && r.output_path) {
+      b.onclick = () => api.open_path(r.output_path);
+    }
+    box.appendChild(row);
+  });
 }
 
 /* ─────────────────────────── actualizaciones ─────────────────────────── */
@@ -791,8 +1040,12 @@ function wireEvents() {
     renderFolders(); loadLibrary(); toast("Se guardará junto a cada archivo original");
   };
   $("#btnRefresh").onclick = () => { loadLibrary(); toast("Lista actualizada", 1200); };
+  $("#btnSelAll").onclick = selectAllVisible;
+  $("#btnSelNone").onclick = selectNone;
   $("#libSearch").oninput = renderLibrary;
   $("#btnStart").onclick = startJob;
+  $("#btnBatchNew").onclick = () => showView("viewHome");
+  $("#btnBatchOpenOut").onclick = () => api.open_folder("output");
   $("#tokenCard").onclick = openTokenModal;
   $("#minSp").onchange = persist;
   $("#maxSp").onchange = persist;
@@ -805,7 +1058,7 @@ function wireEvents() {
   $("#btnShowTok").onclick = () => { const i = $("#tokenInput"); i.type = i.type === "password" ? "text" : "password"; };
   $("#btnDelTok").onclick = async () => {
     state.cfg = { ...state.cfg, ...(await api.clear_token()) };
-    renderToken(); updateHint(); closeTokenModal(); toast("Token eliminado");
+    renderToken(); updateHint(); refreshEtaHint(); closeTokenModal(); toast("Token eliminado");
   };
 
   $("#btnCancel").onclick = () => { api.cancel(); $("#btnCancel").style.display = "none"; logLine("Cancelando… (se detendrá en cuanto termine el paso actual)", "warn"); };
@@ -838,6 +1091,7 @@ async function boot() {
   wireEvents();
   renderSettings();
   renderFolders();
+  renderSelection();
   loadLibrary();
   buildStepper();
   if (!state.init.runtime || !state.init.runtime.ready) {
@@ -882,6 +1136,21 @@ function installMock() {
     verify_token: async () => { await sleep(700); return { valid: true, user: "Diego1329", models: { "pyannote/speaker-diarization-community-1": true, "pyannote/speaker-diarization-3.1": true, "pyannote/segmentation-3.0": false } }; },
     open_url: () => {}, open_path: () => {}, reveal_path: () => {}, cancel: () => {},
     cancel_setup: () => {}, restart_app: () => { location.search = ""; },
+    estimate_batch: async (paths) => {
+      await sleep(200);
+      const items = (paths || []).map((p, i) => ({
+        path: p, name: String(p).split(/[/\\]/).pop(),
+        audio_seconds: 180 + i * 60, total_seconds: 90 + i * 40,
+        stages: [
+          { index: 0, label: "Audio", seconds: 5 },
+          { index: 1, label: "Transcribir", seconds: 50 + i * 20 },
+          { index: 2, label: "Alinear", seconds: 12 },
+          { index: 3, label: "Hablantes", seconds: 23 + i * 10 },
+        ],
+        device: "cuda", has_speakers: true, from_history: false, model: "small",
+      }));
+      return { ok: true, items, total_seconds: items.reduce((a, x) => a + x.total_seconds, 0), count: items.length, device: "cuda" };
+    },
     check_updates: async (manual) => {
       await sleep(600);
       const force = location.search.includes("update") || manual;
@@ -923,39 +1192,67 @@ function installMock() {
       return { ok: true };
     },
     win_minimize: () => {}, win_toggle_maximize: () => {}, win_close: () => {},
-    start: async () => {
+    start: async (path) => window.pywebview.api.start_batch([path], {}),
+    start_batch: async (paths) => {
       (async () => {
-        window.__bridge.onLog("Archivo: reunion-prowl-13-mayo.mp4 (412.7 MB)");
-        window.__bridge.onLog("La transcripción se guardará en: C:\\Users\\Diego\\Documents\\Transcripciones\\reunion-prowl-13-mayo.txt");
-        const stages = [[0, "Extrayendo audio de 'reunion-prowl.mp4'", 1500], [1, "Transcribiendo", 6000], [2, "Alineando timestamps por palabra", 3000], [3, "Identificando hablantes", 4500]];
-        const t0 = Date.now();
-        window.__bridge.onLog("Dispositivo: CPU  |  Modelo Whisper: small  |  Idioma: es");
-        for (const [i, name, dur] of stages) {
-          const s0 = Date.now();
-          window.__bridge.onProgress({ stage: name, stage_index: i, stage_total: 3, pct: null, elapsed: (Date.now() - t0) / 1000, stage_elapsed: 0, text: name + " · trabajando…" });
-          await sleep(700);
-          while (Date.now() - s0 < dur) {
-            const pct = i === 0 ? null : Math.min(100, ((Date.now() - s0) / dur) * 100);
-            const se = (Date.now() - s0) / 1000;
-            const eta = pct && pct >= 3 ? se * (100 - pct) / pct : null;
-            window.__bridge.onProgress({ stage: name, stage_index: i, stage_total: 3, pct, elapsed: (Date.now() - t0) / 1000, stage_elapsed: se,
-              text: `${name} · ${pct == null ? "trabajando…" : Math.round(pct) + "%" + (eta != null ? " · faltan ~" + Math.round(eta) + " s" : "")} · ${Math.round(se)} s en esta etapa` });
-            await sleep(400);
+        const B = window.__bridge;
+        const list = paths || [];
+        const results = [];
+        const batchT0 = Date.now();
+        for (let fi = 0; fi < list.length; fi++) {
+          const name = String(list[fi]).split(/[/\\]/).pop();
+          const est = {
+            total_seconds: 80, audio_seconds: 200,
+            stages: [
+              { index: 0, label: "Audio", seconds: 4 },
+              { index: 1, label: "Transcribir", seconds: 40 },
+              { index: 2, label: "Alinear", seconds: 10 },
+              { index: 3, label: "Hablantes", seconds: 26 },
+            ],
+          };
+          const rest = (list.length - fi - 1) * 80;
+          B.onBatchFile({
+            index: fi, total: list.length, path: list[fi], name, size_mb: 100,
+            estimate: est, batch_eta: est.total_seconds + rest, batch_elapsed: (Date.now() - batchT0) / 1000,
+          });
+          B.onLog(`Archivo: ${name}`);
+          const stages = [[0, "Extrayendo audio", 800], [1, "Transcribiendo", 2500], [2, "Alineando", 1200], [3, "Identificando hablantes", 1500]];
+          const t0 = Date.now();
+          for (const [i, sname, dur] of stages) {
+            const s0 = Date.now();
+            while (Date.now() - s0 < dur) {
+              const pct = i === 0 ? null : Math.min(100, ((Date.now() - s0) / dur) * 100);
+              const se = (Date.now() - s0) / 1000;
+              const eta_stage = pct && pct >= 3 ? se * (100 - pct) / pct : Math.max(0, (est.stages[i]?.seconds || 10) - se);
+              const eta_job = eta_stage + est.stages.slice(i + 1).reduce((a, x) => a + x.seconds, 0);
+              B.onProgress({
+                stage: sname, stage_index: i, stage_total: 3, pct,
+                elapsed: (Date.now() - t0) / 1000, stage_elapsed: se,
+                eta_stage, eta_job, eta_batch: eta_job + rest,
+                batch_index: fi, batch_total: list.length,
+                text: `${sname} · faltan ~${Math.round(eta_stage)} s`,
+              });
+              await sleep(350);
+            }
           }
+          const item = {
+            ok: true, path: list[fi], name,
+            output_path: `D:/out/${name}.txt`, elapsed: (Date.now() - t0) / 1000,
+            speakers: ["SPEAKER_00", "SPEAKER_01"],
+            groups: [
+              { speaker: "SPEAKER_00", start: 0, text: "Buenas, ¿se escucha?" },
+              { speaker: "SPEAKER_01", start: 9, text: "Sí, adelante con las pruebas." },
+            ],
+          };
+          results.push(item);
+          B.onFileDone(item);
         }
-        window.__bridge.onLog("Hablantes detectados: 2 — SPEAKER_00, SPEAKER_01");
-        window.__bridge.onDone({
-          output_path: "D:\\videos\\reunion-prowl.txt", elapsed: 87, speakers: ["SPEAKER_00", "SPEAKER_01"],
-          groups: [
-            { speaker: "SPEAKER_00", start: 0, text: "Buenas, ¿se escucha? ¿Viste las pruebas que te mandé? Las hice sobre la URL de producción." },
-            { speaker: "SPEAKER_01", start: 9, text: "Sí, me salieron varios bugs, los estoy arreglando. Eran errores de front-end y back-end, el smart contract no lo he tocado todavía." },
-            { speaker: "SPEAKER_00", start: 31, text: "Claro, hay que arreglar la causa raíz primero, que no sea un loop de errores." },
-            { speaker: "SPEAKER_01", start: 44, text: "Sí, sí, ya entendí cómo funciona el perpetuo: cada cierto tiempo se cobra una comisión del lado perdedor." },
-            { speaker: "SPEAKER_00", start: 62, text: "Perfecto. Primero deja Chuby Time funcionando en DevNet, después terminamos lo de los perpetuos y seguimos con las pruebas." },
-          ],
+        B.onBatchDone({
+          results, elapsed: (Date.now() - batchT0) / 1000,
+          ok_count: results.length, fail_count: 0, total: list.length,
         });
       })();
-      return { ok: true };
+      return { ok: true, count: (paths || []).length };
     },
   } };
 }
