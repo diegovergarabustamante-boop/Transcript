@@ -60,6 +60,15 @@ const ICON_AUDIO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" s
 const ICON_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
 const ICON_LINK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5"/></svg>';
 
+const MODEL_TIPS = {
+  tiny: "Úsalo solo para pruebas rápidas o audios muy cortos y claros.\n\nVentajas: el más rápido; poca RAM (~1 GB).\nDesventajas: muchos errores con ruido, acentos o varios hablantes.\n\nNo lo elijas para trabajo serio.",
+  base: "Úsalo cuando priorizas velocidad y el audio es relativamente limpio (notas, mensajes cortos).\n\nVentajas: claramente mejor que tiny y sigue siendo rápido; ~1 GB RAM.\nDesventajas: aún falla en reuniones largas, jerga o mala calidad.\n\nPaso intermedio si small te parece lento.",
+  small: "Recomendado para el uso diario: reuniones, entrevistas, clases y podcasts.\n\nVentajas: muy buena precisión con tiempo razonable; ~2 GB RAM.\nDesventajas: más lento que tiny/base; en CPU puede tardar.\n\nSi no sabes cuál elegir, quédate con small.",
+  medium: "Úsalo cuando small se equivoca demasiado: ruido de fondo, acentos fuertes o vocabulario técnico.\n\nVentajas: excelente precisión.\nDesventajas: lento y pide ~5 GB RAM/VRAM; en portátiles sin buena GPU se nota.\n\nSube a medium solo si el resultado de small no te convence.",
+  "large-v2": "Para material que debe quedar casi perfecto (subtítulos finales, actas importantes) y tienes GPU potente.\n\nVentajas: precisión muy alta.\nDesventajas: muy lento y ~10 GB de memoria; en CPU es poco práctico.\n\nEvítalo si solo quieres un borrador usable.",
+  "large-v3": "La opción más precisa (versión mejorada de large). Misma idea que large-v2, con mejor calidad de texto en muchos casos.\n\nVentajas: máxima precisión disponible.\nDesventajas: el más pesado y lento; ~10 GB.\n\nResérvalo para trabajos críticos cuando el tiempo no importa tanto.",
+};
+
 /* ─────────────────────────── ajustes ─────────────────────────── */
 function renderSettings() {
   const { models, languages, formats } = state.init;
@@ -74,6 +83,7 @@ function renderSettings() {
     const el = document.createElement("div");
     el.className = "model" + (m.id === cfg.model ? " sel" : "");
     el.dataset.id = m.id;
+    el.setAttribute("data-tip", MODEL_TIPS[m.id] || `${m.id}: ${m.desc}`);
     el.innerHTML = `${m.id === "small" ? '<span class="star" title="Recomendado">★</span>' : ""}<div class="n">${m.id}</div><div class="r">${ram}</div>`;
     el.onclick = () => { cfg.model = m.id; renderSettings(); persist(); };
     grid.appendChild(el);
@@ -302,14 +312,18 @@ function applyPreviewToRow(path, prev) {
   if (dur && prev.duration_label) dur.textContent = prev.duration_label;
   if (prev.thumb_url) {
     let img = $("img", thumb);
+    const svg = $("svg", thumb);
     if (!img) {
       img = document.createElement("img");
       img.alt = "";
       thumb.insertBefore(img, thumb.firstChild);
-      const svg = $("svg", thumb);
-      if (svg) svg.style.display = "none";
     }
+    img.onerror = () => {
+      img.remove();
+      if (svg) svg.style.display = "";
+    };
     img.src = prev.thumb_url;
+    if (svg) svg.style.display = "none";
   }
   if (meta) {
     const it = libItems.find((x) => x.path === path);
@@ -366,11 +380,12 @@ function renderLibrary() {
     if (prev.duration_label) $(".dur", row).textContent = prev.duration_label;
     if (prev.thumb_url) {
       const thumb = $(".thumb", row);
+      const svg = $("svg", thumb);
       const img = document.createElement("img");
       img.alt = "";
+      img.onerror = () => { img.remove(); if (svg) svg.style.display = ""; };
       img.src = prev.thumb_url;
       thumb.insertBefore(img, thumb.firstChild);
-      const svg = $("svg", thumb);
       if (svg) svg.style.display = "none";
     }
     const info = { path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind };
@@ -1246,10 +1261,12 @@ function wireTips() {
     bubble.textContent = text;
     bubble.hidden = false;
     bubble.classList.remove("show", "above", "below");
-    // Posicionar tras medir
+    // Posicionar tras medir (modelos: burbuja un poco más ancha)
     const r = el.getBoundingClientRect();
     const pad = 10;
-    const bw = bubble.offsetWidth || 260;
+    const wide = el.classList.contains("model");
+    bubble.style.maxWidth = wide ? "320px" : "";
+    const bw = bubble.offsetWidth || (wide ? 300 : 260);
     const bh = bubble.offsetHeight || 60;
     let left = r.left + r.width / 2 - bw / 2;
     left = Math.max(pad, Math.min(left, window.innerWidth - bw - pad));

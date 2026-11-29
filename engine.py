@@ -19,6 +19,18 @@ import threading
 import subprocess
 from pathlib import Path
 
+# En Windows, sin esto cada subprocess (ffmpeg, nvidia-smi, where…) abre un CMD un instante
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def _hidden(**kwargs):
+    """kwargs para subprocess sin ventana de consola en Windows."""
+    if os.name == "nt":
+        kwargs = dict(kwargs)
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | _CREATE_NO_WINDOW
+    return kwargs
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Rutas
 # ─────────────────────────────────────────────────────────────────────────────
@@ -26,7 +38,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 
 # Versión de la app (única fuente de verdad; el instalador la lee de aquí)
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 
 # Releases en GitHub: la app consulta la última y se actualiza sola
 GITHUB_OWNER = "diegovergarabustamante-boop"
@@ -178,7 +190,7 @@ def _candidate_pythons() -> list:
         try:
             found = subprocess.run(
                 ["where", cmd] if os.name == "nt" else ["which", cmd],
-                capture_output=True, text=True
+                capture_output=True, text=True, **_hidden()
             ).stdout.strip().splitlines()
             for f in found:
                 candidates.append(Path(f.strip()))
@@ -205,7 +217,7 @@ def _has_whisperx(python_exe: Path) -> bool:
     try:
         result = subprocess.run(
             [str(python_exe), "-c", "import whisperx"],
-            capture_output=True, timeout=30
+            capture_output=True, timeout=30, **_hidden()
         )
         return result.returncode == 0
     except Exception:
@@ -405,26 +417,41 @@ def save_config(config: dict):
 # Información del sistema
 # ─────────────────────────────────────────────────────────────────────────────
 
+_ffmpeg_ok_cache = None
+_gpu_name_cache = None
+
+
 def check_ffmpeg() -> bool:
+    global _ffmpeg_ok_cache
+    if _ffmpeg_ok_cache is not None:
+        return _ffmpeg_ok_cache
     try:
-        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True)
-        return True
+        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True, **_hidden())
+        _ffmpeg_ok_cache = True
     except (subprocess.CalledProcessError, FileNotFoundError):
-        return False
+        _ffmpeg_ok_cache = False
+    except Exception:
+        _ffmpeg_ok_cache = False
+    return _ffmpeg_ok_cache
 
 
 def nvidia_gpu_name() -> str:
     """Nombre de la GPU NVIDIA (vía nvidia-smi) o '' si no hay."""
+    global _gpu_name_cache
+    if _gpu_name_cache is not None:
+        return _gpu_name_cache
     try:
         r = subprocess.run(
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=10, **_hidden(),
         )
         if r.returncode == 0:
-            return r.stdout.strip().splitlines()[0].strip()
+            _gpu_name_cache = r.stdout.strip().splitlines()[0].strip()
+            return _gpu_name_cache
     except Exception:
         pass
-    return ""
+    _gpu_name_cache = ""
+    return _gpu_name_cache
 
 
 def nvidia_gpu_present() -> bool:
@@ -499,7 +526,7 @@ def verify_hf_token(token: str) -> dict:
 # Instalación del entorno (primer uso de la versión instalada)
 # ─────────────────────────────────────────────────────────────────────────────
 
-_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+_NO_WINDOW = _CREATE_NO_WINDOW
 
 
 def runtime_status() -> dict:
@@ -937,10 +964,7 @@ def apply_update(download_url: str, emit=None, cancel_event=None) -> dict:
 
 def extract_audio(input_path: str, output_path: str) -> str:
     cmd = ["ffmpeg", "-i", input_path, "-ar", "16000", "-ac", "1", "-vn", "-y", output_path]
-    kwargs = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW: sin ventana de consola
-    result = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    result = subprocess.run(cmd, capture_output=True, text=True, **_hidden())
     if result.returncode != 0:
         raise RuntimeError(f"FFmpeg no pudo procesar '{input_path}'.\n{result.stderr}")
     return output_path
@@ -1002,9 +1026,7 @@ def fmt_eta(seconds) -> str:
 def probe_duration_seconds(path) -> float | None:
     """Duración del medio en segundos (ffprobe o ffmpeg). None si no se pudo."""
     path = str(path)
-    kwargs = {"capture_output": True, "text": True, "timeout": 60}
-    if os.name == "nt":
-        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    kwargs = _hidden(capture_output=True, text=True, timeout=60)
     # 1) ffprobe
     try:
         r = subprocess.run(
@@ -1654,9 +1676,7 @@ def extract_video_thumbnail(path, dest: Path, seek_seconds: float = 1.0) -> bool
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     seek = max(0.0, float(seek_seconds or 0))
-    kwargs = {"capture_output": True, "timeout": 45}
-    if os.name == "nt":
-        kwargs["creationflags"] = 0x08000000
+    kwargs = _hidden(capture_output=True, timeout=45)
     # -ss antes de -i: más rápido; scale a ancho ~180px
     cmd = [
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
@@ -1731,8 +1751,14 @@ def media_preview(path) -> dict:
             if not extract_video_thumbnail(path, thumb, seek):
                 out["error"] = out["error"] or "No se pudo generar la miniatura"
         if thumb.is_file():
-            # cache-bust por mtime del jpg
-            out["thumb_url"] = file_url(thumb) + f"?t={int(thumb.stat().st_mtime)}"
+            # data: URL — WebView2 suele bloquear file:// para <img> desde la UI
+            try:
+                import base64
+                raw = thumb.read_bytes()
+                if raw:
+                    out["thumb_url"] = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+            except OSError:
+                out["error"] = out["error"] or "No se pudo leer la miniatura"
     return out
 
 
