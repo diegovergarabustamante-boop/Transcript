@@ -223,13 +223,26 @@ def bootstrap():
 # Configuración y token
 # ─────────────────────────────────────────────────────────────────────────────
 
+def default_media_folder() -> str:
+    """Carpeta inicial donde buscar videos/audios: Videos del usuario."""
+    videos = Path.home() / "Videos"
+    return str(videos if videos.is_dir() else Path.home())
+
+
+def default_output_folder() -> str:
+    """Carpeta por defecto donde se guardan las transcripciones."""
+    return str(Path.home() / "Documents" / "Transcripciones")
+
+
 DEFAULT_CONFIG = {
     "model": "small",
     "language": None,
     "format": "txt",
     "min_speakers": None,
     "max_speakers": None,
-    "input_folder": str(APP_DIR),
+    "input_folder": default_media_folder(),
+    # "" o None = guardar junto al archivo original
+    "output_folder": default_output_folder(),
 }
 
 
@@ -266,13 +279,61 @@ def load_config() -> dict:
                     cfg[key] = saved[key]
         except Exception:
             pass
-    if not cfg.get("input_folder"):
-        cfg["input_folder"] = str(APP_DIR)
-    else:
-        folder = Path(cfg["input_folder"]).expanduser()
-        cfg["input_folder"] = str(folder.resolve()) if folder.is_dir() else str(APP_DIR)
+    folder = Path(cfg["input_folder"] or "").expanduser() if cfg.get("input_folder") else None
+    cfg["input_folder"] = str(folder.resolve()) if folder and folder.is_dir() else default_media_folder()
+    cfg["output_folder"] = str(Path(cfg["output_folder"]).expanduser()) if cfg.get("output_folder") else ""
     cfg["hf_token"] = load_saved_token() or None
     return cfg
+
+
+def output_dir_for(input_path: Path, config: dict) -> Path:
+    """Carpeta donde se guarda la transcripción de `input_path`."""
+    out = config.get("output_folder")
+    return Path(out).expanduser() if out else input_path.parent
+
+
+def unique_path(path: Path) -> Path:
+    """Si `path` ya existe, devuelve 'nombre (2).ext', 'nombre (3).ext'... para no pisar trabajos anteriores."""
+    if not path.exists():
+        return path
+    n = 2
+    while True:
+        cand = path.with_name(f"{path.stem} ({n}){path.suffix}")
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def list_media(folder, config: dict, limit: int = 400) -> list:
+    """
+    Lista los audios/videos de `folder` (sin subcarpetas), del más nuevo al más viejo.
+    Cada item indica si ya existe una transcripción en la carpeta de salida.
+    """
+    folder = Path(folder)
+    items = []
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return items
+    for f in entries:
+        try:
+            if not f.is_file() or f.suffix.lower() not in AUDIO_EXTENSIONS | VIDEO_EXTENSIONS:
+                continue
+            st = f.stat()
+        except OSError:
+            continue
+        out_dir = output_dir_for(f, config)
+        done = any((out_dir / (f.stem + ext)).exists() for ext in EXT_MAP.values())
+        items.append({
+            "path": str(f),
+            "name": f.name,
+            "size_mb": round(st.st_size / 1_048_576, 1),
+            "kind": "video" if f.suffix.lower() in VIDEO_EXTENSIONS else "audio",
+            "mtime": st.st_mtime,
+            "done": done,
+        })
+    items.sort(key=lambda i: i["mtime"], reverse=True)
+    return items[:limit]
 
 
 def save_config(config: dict):
@@ -399,14 +460,68 @@ def _fmt_clock(seconds: float) -> str:
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
+def _cache_dirs() -> list:
+    """Carpetas donde se descargan los modelos (HuggingFace y torch hub)."""
+    dirs = []
+    try:
+        from huggingface_hub import constants
+        dirs.append(Path(constants.HF_HUB_CACHE))
+    except Exception:
+        dirs.append(Path.home() / ".cache" / "huggingface" / "hub")
+    dirs.append(Path(os.environ.get("TORCH_HOME") or (Path.home() / ".cache" / "torch")) / "hub")
+    return dirs
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        total += _dir_size(Path(e.path))
+                    elif e.is_file(follow_symlinks=False):
+                        total += e.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _models_cache_bytes() -> int:
+    return sum(_dir_size(d) for d in _cache_dirs())
+
+
+def fmt_eta(seconds) -> str:
+    if seconds is None:
+        return ""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min {seconds % 60:02d} s"
+    return f"{seconds // 3600} h {(seconds % 3600) // 60:02d} min"
+
+
+def describe_progress(info: dict) -> str:
+    """Frase descriptiva del estado actual (la usan la consola y la interfaz)."""
+    parts = [info["stage"]]
+    if info["pct"] is not None:
+        parts.append(f"{info['pct']:.0f}%")
+        if info.get("eta") is not None:
+            parts.append(f"faltan ~{fmt_eta(info['eta'])}")
+    else:
+        parts.append("trabajando…")
+    if info.get("download_mb"):
+        parts.append(f"descargados {info['download_mb']:.0f} MB de modelos")
+    parts.append(f"{_fmt_clock(info['stage_elapsed'])} en esta etapa")
+    return " · ".join(parts)
+
+
 def console_emit(info: dict):
     """Emisor por defecto: una línea de texto por evento."""
-    pct = f"{info['pct']:5.1f}%" if info["pct"] is not None else "  ... (sin % disponible aún)"
-    print(
-        f"         [{_fmt_clock(info['elapsed'])}] {info['stage']}: {pct}"
-        f"   (en esta etapa: {_fmt_clock(info['stage_elapsed'])})",
-        flush=True,
-    )
+    print(f"         [{_fmt_clock(info['elapsed'])}] {describe_progress(info)}", flush=True)
 
 
 class ProgressReporter:
@@ -433,6 +548,7 @@ class ProgressReporter:
         self._stage_total = 3
         self._stage_t0 = self._t0
         self._pct = None
+        self._cache0 = 0          # tamaño de la caché de modelos al empezar la etapa
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -442,10 +558,12 @@ class ProgressReporter:
 
     def stage(self, name: str, index: int = 0, total: int = 3):
         self._check_cancel()
+        base = _models_cache_bytes() if name.startswith("Cargando") else 0
         with self._lock:
             self._stage, self._stage_index, self._stage_total = name, index, total
             self._stage_t0 = time.time()
             self._pct = None
+            self._cache0 = base
         self._emit()
 
     def update(self, pct: float):
@@ -462,14 +580,26 @@ class ProgressReporter:
     def snapshot(self) -> dict:
         with self._lock:
             now = time.time()
-            return {
-                "stage": self._stage,
+            stage_elapsed = now - self._stage_t0
+            pct = self._pct
+            stage, cache0 = self._stage, self._cache0
+            info = {
+                "stage": stage,
                 "stage_index": self._stage_index,
                 "stage_total": self._stage_total,
-                "pct": self._pct,
+                "pct": pct,
                 "elapsed": now - self._t0,
-                "stage_elapsed": now - self._stage_t0,
+                "stage_elapsed": stage_elapsed,
+                # Tiempo restante estimado de la etapa (solo con suficiente avance)
+                "eta": (stage_elapsed * (100.0 - pct) / pct) if pct and 3.0 <= pct < 100.0 else None,
+                "download_mb": None,
             }
+        # Mientras se cargan modelos, mostrar cuánto se ha descargado (fuera del lock)
+        if stage.startswith("Cargando") and cache0 is not None:
+            grown = _models_cache_bytes() - cache0
+            if grown > 512 * 1024:
+                info["download_mb"] = grown / 1_048_576
+        return info
 
     def _emit(self):
         if not self._stage:  # todavía no empezó ninguna etapa
@@ -555,14 +685,21 @@ def transcribe_and_diarize(audio_path: str, config: dict,
 
     # ── 1. Transcripción ────────────────────────────────────────────────────
     def run_asr(asr_device, asr_compute):
-        reporter.stage("Cargando modelo Whisper (puede descargarse la primera vez)", 1)
+        reporter.stage("Cargando modelo Whisper (la primera vez se descarga)", 1)
+        log(f"Cargando el modelo Whisper '{model_size}' en {asr_device.upper()}…")
+        t = time.time()
         model = whisperx.load_model(model_size, asr_device, compute_type=asr_compute,
                                     language=language)
+        log(f"Modelo Whisper listo ({time.time() - t:.0f} s).")
         reporter.stage("Leyendo audio", 1)
         audio = whisperx.load_audio(audio_path)
+        minutes = len(audio) / 16000 / 60
+        log(f"Audio listo: {minutes:.1f} min de duración. Empezando a transcribir…")
         reporter.stage("Transcribiendo", 1)
+        t = time.time()
         res = model.transcribe(audio, batch_size=8,
                                **_with_progress(model.transcribe, reporter))
+        log(f"Transcripción terminada en {fmt_eta(time.time() - t)}.")
         del model
         return audio, res
 
@@ -581,13 +718,17 @@ def transcribe_and_diarize(audio_path: str, config: dict,
     _free_memory(torch)
 
     detected_lang = result.get("language", "desconocido")
-    log(f"Idioma detectado: {detected_lang}  |  Segmentos: {len(result.get('segments', []))}")
+    n_words = sum(len(s.get("text", "").split()) for s in result.get("segments", []))
+    log(f"Idioma detectado: {detected_lang}  |  {len(result.get('segments', []))} segmentos, "
+        f"~{n_words} palabras.")
 
     # ── 2. Alineación de timestamps ──────────────────────────────────────────
     try:
-        reporter.stage("Cargando modelo de alineación", 2)
+        reporter.stage("Cargando modelo de alineación (la primera vez se descarga)", 2)
+        log(f"Cargando el modelo de alineación para '{detected_lang}'…")
         model_a, metadata = whisperx.load_align_model(language_code=detected_lang, device=device)
         reporter.stage("Alineando timestamps por palabra", 2)
+        log("Ajustando el tiempo exacto de cada palabra…")
         try:  # whisperx.align es un wrapper sin firma; la función real está en .alignment
             from whisperx.alignment import align as align_fn
         except ImportError:
@@ -614,7 +755,8 @@ def transcribe_and_diarize(audio_path: str, config: dict,
             if config.get("max_speakers"):
                 diarize_kwargs["max_speakers"] = config["max_speakers"]
 
-            reporter.stage("Cargando modelo de hablantes (puede descargarse la primera vez)", 3)
+            reporter.stage("Cargando modelo de hablantes (la primera vez se descarga)", 3)
+            log("Cargando el modelo de identificación de hablantes (pyannote)…")
             # whisperx recientes: whisperx.diarize.DiarizationPipeline(token=...)
             # whisperx antiguos: whisperx.DiarizationPipeline(use_auth_token=...)
             try:
@@ -627,6 +769,7 @@ def transcribe_and_diarize(audio_path: str, config: dict,
                 diarize_model = DiarizationPipeline(use_auth_token=hf_token, device=device)
 
             reporter.stage("Identificando hablantes", 3)
+            log("Analizando las voces para separar a los hablantes…")
             diarize_segments = diarize_model(
                 audio, **diarize_kwargs, **_with_progress(diarize_model.__call__, reporter)
             )
@@ -635,7 +778,14 @@ def transcribe_and_diarize(audio_path: str, config: dict,
 
             speakers = {s.get("speaker") for s in result.get("segments", []) if s.get("speaker")}
             if speakers:
-                log(f"Hablantes detectados: {len(speakers)} — {', '.join(sorted(speakers))}")
+                talk = {}
+                for s in result.get("segments", []):
+                    if s.get("speaker"):
+                        talk[s["speaker"]] = talk.get(s["speaker"], 0.0) + max(
+                            0.0, s.get("end", 0.0) - s.get("start", 0.0))
+                total_talk = sum(talk.values()) or 1.0
+                resumen = ", ".join(f"{k} {v / total_talk * 100:.0f}%" for k, v in sorted(talk.items()))
+                log(f"Hablantes detectados: {len(speakers)} — tiempo de habla: {resumen}")
             else:
                 log("Advertencia: no se asignó ningún hablante a los segmentos.")
         except CancelledError:
@@ -734,30 +884,44 @@ def format_output(segments: list, fmt: str) -> str:
 def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=print) -> dict:
     """
     Extrae el audio (si hace falta), transcribe, identifica hablantes y guarda el
-    resultado junto al archivo original.
+    resultado en la carpeta de salida (`output_folder`; vacío = junto al original).
+    Nunca pisa un archivo existente: agrega " (2)", " (3)"… al nombre.
 
     Devuelve {"output_path", "content", "segments", "groups", "speakers"}.
     Lanza RuntimeError (error legible) o CancelledError.
     """
+    import tempfile
+
     input_path = Path(input_path)
     own_reporter = reporter is None
     if own_reporter:
         reporter = ProgressReporter()
 
-    output_path = input_path.with_suffix(EXT_MAP[config["format"]])
+    out_dir = output_dir_for(input_path, config)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"No se puede usar la carpeta de salida '{out_dir}': {exc}") from exc
+    output_path = unique_path(out_dir / (input_path.stem + EXT_MAP[config["format"]]))
+
+    size_mb = input_path.stat().st_size / 1_048_576
+    log(f"Archivo: {input_path.name} ({size_mb:.1f} MB)")
+    log(f"La transcripción se guardará en: {output_path}")
+
     temp_audio = None
+    t_job = time.time()
     try:
         suffix = input_path.suffix.lower()
-        if suffix in VIDEO_EXTENSIONS or suffix not in AUDIO_EXTENSIONS:
-            reporter.stage(f"Extrayendo audio de '{input_path.name}'", 0)
-            temp_audio = str(input_path.with_suffix(".temp_audio.wav"))
+        if suffix != ".wav":  # todo lo que no sea WAV se convierte a WAV 16 kHz mono
+            what = "Extrayendo audio de" if suffix in VIDEO_EXTENSIONS else "Convirtiendo a WAV"
+            reporter.stage(f"{what} '{input_path.name}'", 0)
+            log(f"{what} '{input_path.name}' con FFmpeg…")
+            # El audio temporal va a la carpeta temporal del sistema, no junto al archivo
+            fd, temp_audio = tempfile.mkstemp(prefix="transcriptor_", suffix=".wav")
+            os.close(fd)
+            t = time.time()
             extract_audio(str(input_path), temp_audio)
-            audio_path = temp_audio
-            log("Audio extraído correctamente.")
-        elif suffix != ".wav":
-            reporter.stage(f"Convirtiendo '{input_path.name}' a WAV", 0)
-            temp_audio = str(input_path.with_suffix(".temp_audio.wav"))
-            extract_audio(str(input_path), temp_audio)
+            log(f"Audio listo en {time.time() - t:.0f} s.")
             audio_path = temp_audio
         else:
             audio_path = str(input_path)
@@ -774,8 +938,8 @@ def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=pri
 
     segments = result.get("segments", [])
     content = format_output(segments, config["format"])
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
+    log(f"✓ Guardado en {output_path}  (total {fmt_eta(time.time() - t_job)})")
 
     return {
         "output_path": str(output_path),

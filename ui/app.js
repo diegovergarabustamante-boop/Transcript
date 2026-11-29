@@ -140,19 +140,87 @@ function setFile(info) {
   if (!info) return;
   if (info.error) { toast(info.error, 4000); return; }
   state.file = info;
-  document.body.classList.add("has-file");
-  $("#homeGrid").classList.add("has-file");
-  const card = $("#fileCard");
-  card.classList.add("show");
-  $("#fileIco").innerHTML = info.kind === "video" ? ICON_VIDEO : ICON_AUDIO;
-  $("#fileName").textContent = info.name;
-  $("#fileSub").textContent = `${info.kind === "video" ? "VIDEO" : "AUDIO"} · ${info.size_mb} MB`;
-  $("#dropTitle").textContent = "Suelta otro archivo para reemplazarlo";
+  const sel = $("#selHint");
+  sel.innerHTML = "";
+  const b = document.createElement("b");
+  b.textContent = info.name;
+  sel.append("Seleccionado: ", b, ` · ${info.size_mb} MB`);
   $("#btnStart").disabled = false;
+  markSelected();
 }
 async function pickFile() {
   const info = await api.pick_file();
   setFile(info);
+}
+
+/* ─────────────────────────── carpetas y biblioteca ─────────────────────────── */
+function renderFolders() {
+  const c = state.cfg;
+  const inp = $("#inPath"), out = $("#outPath");
+  inp.textContent = c.input_folder || "(sin elegir)";
+  inp.title = c.input_folder || "";
+  if (c.output_folder) {
+    out.textContent = c.output_folder; out.title = c.output_folder; out.classList.remove("empty");
+  } else {
+    out.textContent = "Junto a cada archivo original"; out.title = ""; out.classList.add("empty");
+  }
+  $("#lnkSameFolder").style.display = c.output_folder ? "" : "none";
+  $("#btnOutOpen").style.display = c.output_folder ? "" : "none";
+}
+
+const fmtDate = (ts) => new Date(ts * 1000).toLocaleDateString("es", { day: "2-digit", month: "short", year: "numeric" });
+let libItems = [];
+
+async function loadLibrary() {
+  const res = await api.list_media();
+  libItems = res.items || [];
+  state.libError = res.error;
+  renderLibrary();
+}
+function renderLibrary() {
+  const list = $("#libList");
+  const q = $("#libSearch").value.trim().toLowerCase();
+  const items = libItems.filter((i) => !q || i.name.toLowerCase().includes(q));
+  $("#libCount").textContent = libItems.length ? `${items.length}${q ? " de " + libItems.length : ""}` : "";
+  list.innerHTML = "";
+  if (!items.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    if (state.libError) {
+      e.innerHTML = `<b>No se puede leer la carpeta</b>${state.libError}<br><button class="btn sm">Elegir otra carpeta</button>`;
+    } else if (q) {
+      e.innerHTML = `<b>Sin resultados</b>Ningún archivo coincide con “${q.replace(/</g, "&lt;")}”.`;
+    } else {
+      e.innerHTML = `<b>No hay audios ni videos en esta carpeta</b>Copia tus grabaciones ahí, o elige otra carpeta.<br><button class="btn sm">Elegir otra carpeta</button>`;
+    }
+    const b = $("button", e);
+    if (b) b.onclick = () => pickFolder("input");
+    list.appendChild(e);
+    return;
+  }
+  items.forEach((it) => {
+    const row = document.createElement("div");
+    row.className = "item" + (state.file && state.file.path === it.path ? " sel" : "");
+    row.dataset.path = it.path;
+    row.innerHTML = `<div class="ic">${it.kind === "video" ? ICON_VIDEO : ICON_AUDIO}</div>
+      <div class="nm"><b></b><small>${it.kind === "video" ? "VIDEO" : "AUDIO"} · ${it.size_mb} MB · ${fmtDate(it.mtime)}</small></div>
+      ${it.done ? '<span class="badge done" title="Ya existe una transcripción de este archivo">✓ transcrito</span>' : ""}`;
+    $("b", row).textContent = it.name;
+    row.onclick = () => setFile({ path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind });
+    row.ondblclick = () => { setFile({ path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind }); startJob(); };
+    list.appendChild(row);
+  });
+}
+function markSelected() {
+  $$("#libList .item").forEach((r) => r.classList.toggle("sel", !!state.file && r.dataset.path === state.file.path));
+}
+async function pickFolder(kind) {
+  const cfg = await api.pick_folder(kind);
+  if (!cfg) return;
+  state.cfg = { ...state.cfg, ...cfg };
+  renderFolders();
+  loadLibrary();
+  toast(kind === "input" ? "Carpeta de videos actualizada" : "Las transcripciones se guardarán ahí");
 }
 
 /* ─────────────────────────── token / modal ─────────────────────────── */
@@ -260,12 +328,16 @@ function setRing(pct, indeterminate) {
 function logLine(msg, cls = "") {
   const log = $("#log");
   const row = document.createElement("div");
-  row.className = "l " + (cls || (/^⚠|Advertencia/.test(msg) ? "warn" : /^✗/.test(msg) ? "err" : ""));
+  const auto = /^⚠|Advertencia/.test(msg) ? "warn" : /^✗/.test(msg) ? "err" : /^✓/.test(msg) ? "ok" : "";
+  row.className = "l " + (cls || auto);
   const stamp = clock(state.t0 ? (Date.now() - state.t0) / 1000 : 0);
   row.innerHTML = `<span class="t">${stamp}</span>`;
   row.appendChild(document.createTextNode(msg));
+  // Solo se autodesplaza si el usuario está al final (así puede leer hacia arriba)
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 40;
   log.appendChild(row);
-  log.scrollTop = log.scrollHeight;
+  while (log.childElementCount > 800) log.firstChild.remove();
+  if (atBottom) log.scrollTop = log.scrollHeight;
 }
 
 async function startJob() {
@@ -275,6 +347,8 @@ async function startJob() {
   state.running = true;
   state.t0 = Date.now();
   state.lastStage = -1;
+  state.lastStageName = null;
+  state.lastTick = 0;
   $("#log").innerHTML = "";
   $("#errBox").classList.remove("show");
   $("#btnCancel").style.display = "";
@@ -287,7 +361,6 @@ async function startJob() {
   setRing(0, true);
   buildStepper();
   setStepStates(0);
-  logLine(`Archivo: ${state.file.name} (${state.file.size_mb} MB)`);
   showView("viewProgress");
 
   const r = await api.start(state.file.path, currentSettings());
@@ -320,7 +393,16 @@ const bridge = {
     if (idx !== state.lastStage) {
       state.lastStage = idx;
       setStepStates(idx);
-      logLine(`▸ ${info.stage}`);
+    }
+    // Línea nueva al cambiar de sub-etapa (p. ej. "Cargando modelo" → "Transcribiendo")
+    if (info.stage !== state.lastStageName) {
+      state.lastStageName = info.stage;
+      state.lastTick = Date.now();
+      logLine(`▸ ${info.stage}`, "stage");
+    } else if (Date.now() - (state.lastTick || 0) >= 5000) {
+      // Y cada 5 s un resumen del estado, para saber que sigue trabajando
+      state.lastTick = Date.now();
+      logLine(info.text || `${info.stage}…`, "tick");
     }
   },
   onLog(msg) { logLine(String(msg)); },
@@ -329,6 +411,7 @@ const bridge = {
     setRing(100, false);
     renderResult(res);
     showView("viewResult");
+    loadLibrary(); // para marcar el archivo como "✓ transcrito"
   },
   onCancelled() {
     state.running = false;
@@ -470,7 +553,16 @@ function wireEvents() {
   // Evita que el navegador abra el archivo si se suelta fuera de la zona
   ["dragover", "drop"].forEach((ev) => document.addEventListener(ev, (e) => e.preventDefault()));
 
-  $("#btnChange").onclick = pickFile;
+  $("#btnInPick").onclick = () => pickFolder("input");
+  $("#btnOutPick").onclick = () => pickFolder("output");
+  $("#btnInOpen").onclick = () => api.open_folder("input");
+  $("#btnOutOpen").onclick = () => api.open_folder("output");
+  $("#lnkSameFolder").onclick = async () => {
+    state.cfg = { ...state.cfg, ...(await api.set_output_next_to_source()) };
+    renderFolders(); loadLibrary(); toast("Se guardará junto a cada archivo original");
+  };
+  $("#btnRefresh").onclick = () => { loadLibrary(); toast("Lista actualizada", 1200); };
+  $("#libSearch").oninput = renderLibrary;
   $("#btnStart").onclick = startJob;
   $("#tokenCard").onclick = openTokenModal;
   $("#minSp").onchange = persist;
@@ -505,10 +597,11 @@ async function boot() {
   state.cfg = state.init.config;
   document.body.classList.toggle("native", !state.init.frameless);
   $("#ver").textContent = "v" + state.init.version;
-  $("#formatTags").innerHTML = state.init.media_exts.map((e) => `<span>${e.replace(".", "")}</span>`).join("");
   wireWindow();
   wireEvents();
   renderSettings();
+  renderFolders();
+  loadLibrary();
   buildStepper();
   loadSystem();
   if (!state.cfg.has_token) setTimeout(() => toast("Tip: configura el token para separar hablantes", 3500), 800);
@@ -517,8 +610,17 @@ async function boot() {
 /* API simulada: permite abrir ui/index.html en un navegador para diseñar la interfaz */
 function installMock() {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const cfg = { model: "small", language: "es", format: "txt", min_speakers: null, max_speakers: 2, has_token: true, token_masked: "hf_ovC...ZkSu" };
+  const cfg = { model: "small", language: "es", format: "txt", min_speakers: null, max_speakers: 2, has_token: true, token_masked: "hf_ovC...ZkSu", input_folder: "C:\\Users\\Diego\\Videos\\Reuniones", output_folder: "C:\\Users\\Diego\\Documents\\Transcripciones" };
+  const now = Date.now() / 1000;
+  const mockItems = [
+    ["reunion-prowl-13-mayo.mp4", "video", 412.7, 0, false], ["entrevista-cliente.m4a", "audio", 38.2, 3, true],
+    ["daily-standup.mp4", "video", 128.4, 8, true], ["clase-blockchain-parte-2.mkv", "video", 1204.9, 20, false],
+    ["nota-de-voz.mp3", "audio", 2.1, 31, false], ["podcast-ep12.wav", "audio", 215.0, 45, true],
+  ].map(([name, kind, size_mb, d, done]) => ({ path: "C:/Videos/" + name, name, kind, size_mb, mtime: now - d * 86400, done }));
   window.pywebview = { api: {
+    list_media: async () => ({ folder: cfg.input_folder, items: mockItems, error: null }),
+    pick_folder: async () => ({ ...cfg }), open_folder: async () => true,
+    set_output_next_to_source: async () => { cfg.output_folder = ""; return { ...cfg }; },
     get_init: async () => ({
       version: "0.1.0-mock", frameless: true, config: { ...cfg },
       models: [["tiny", "Muy rápido  | Precisión básica    | ~1 GB RAM"], ["base", "Rápido      | Precisión buena     | ~1 GB RAM"], ["small", "Moderado    | Precisión muy buena | ~2 GB RAM  ← recomendado"], ["medium", "Lento       | Precisión excelente | ~5 GB RAM"], ["large-v2", "Muy lento   | Precisión máxima    | ~10 GB RAM"], ["large-v3", "Muy lento   | Precisión máxima+   | ~10 GB RAM"]].map(([id, desc]) => ({ id, desc })),
@@ -535,16 +637,21 @@ function installMock() {
     win_minimize: () => {}, win_toggle_maximize: () => {}, win_close: () => {},
     start: async () => {
       (async () => {
+        window.__bridge.onLog("Archivo: reunion-prowl-13-mayo.mp4 (412.7 MB)");
+        window.__bridge.onLog("La transcripción se guardará en: C:\\Users\\Diego\\Documents\\Transcripciones\\reunion-prowl-13-mayo.txt");
         const stages = [[0, "Extrayendo audio de 'reunion-prowl.mp4'", 1500], [1, "Transcribiendo", 6000], [2, "Alineando timestamps por palabra", 3000], [3, "Identificando hablantes", 4500]];
         const t0 = Date.now();
         window.__bridge.onLog("Dispositivo: CPU  |  Modelo Whisper: small  |  Idioma: es");
         for (const [i, name, dur] of stages) {
           const s0 = Date.now();
-          window.__bridge.onProgress({ stage: name, stage_index: i, stage_total: 3, pct: null, elapsed: (Date.now() - t0) / 1000, stage_elapsed: 0 });
+          window.__bridge.onProgress({ stage: name, stage_index: i, stage_total: 3, pct: null, elapsed: (Date.now() - t0) / 1000, stage_elapsed: 0, text: name + " · trabajando…" });
           await sleep(700);
           while (Date.now() - s0 < dur) {
             const pct = i === 0 ? null : Math.min(100, ((Date.now() - s0) / dur) * 100);
-            window.__bridge.onProgress({ stage: name, stage_index: i, stage_total: 3, pct, elapsed: (Date.now() - t0) / 1000, stage_elapsed: (Date.now() - s0) / 1000 });
+            const se = (Date.now() - s0) / 1000;
+            const eta = pct && pct >= 3 ? se * (100 - pct) / pct : null;
+            window.__bridge.onProgress({ stage: name, stage_index: i, stage_total: 3, pct, elapsed: (Date.now() - t0) / 1000, stage_elapsed: se,
+              text: `${name} · ${pct == null ? "trabajando…" : Math.round(pct) + "%" + (eta != null ? " · faltan ~" + Math.round(eta) + " s" : "")} · ${Math.round(se)} s en esta etapa` });
             await sleep(400);
           }
         }

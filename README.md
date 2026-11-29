@@ -94,7 +94,10 @@ Sin este paso el programa transcribe, pero **no** diferencia hablantes (todo sal
 
 Haz doble clic en **`Transcriptor.bat`** (o ejecuta `python app.py` con el entorno activado).
 
-1. Arrastra un audio o video a la ventana, o haz clic para elegirlo.
+1. Arriba a la izquierda defines dos carpetas (botón **Cambiar**; **Abrir** las muestra en el Explorador):
+   - **Carpeta con tus videos y audios:** sus archivos aparecen en una lista (con búsqueda). Haz clic en uno para elegirlo; los que ya tienen transcripción muestran **✓ transcrito**.
+   - **Las transcripciones se guardan en:** por defecto `Documentos\Transcripciones`. Si ya existe un archivo con ese nombre no lo pisa: crea `nombre (2).txt`.
+   - ¿Un archivo que no está en la carpeta? Arrástralo a la franja inferior de la lista o haz clic para buscarlo.
 2. Ajusta modelo, idioma, formato y cantidad de hablantes en el panel derecho.
 3. Pulsa el botón del token para ver la guía paso a paso (con los enlaces) y verificar que tu cuenta tiene acceso a los modelos.
 4. Pulsa **Iniciar transcripción**: verás el porcentaje por etapa, el tiempo transcurrido y un registro en vivo. Puedes cancelar en cualquier momento.

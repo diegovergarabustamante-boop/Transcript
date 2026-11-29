@@ -244,9 +244,10 @@ def config_menu(config: dict) -> dict:
         print(f"  [5] Máx. hablantes   :  {config.get('max_speakers') or 'Auto'}")
         print(f"  [6] Mín. hablantes   :  {config.get('min_speakers') or 'Auto'}")
         print(f"  [7] Carpeta inicial  :  {folder_display}")
-        print("\n  [8] ← Volver\n")
+        print(f"  [8] Carpeta de salida:  {config.get('output_folder') or 'junto a cada archivo original'}")
+        print("\n  [9] ← Volver\n")
 
-        opt = input("  Elige qué configurar (1-8): ").strip()
+        opt = input("  Elige qué configurar (1-9): ").strip()
 
         if opt == "1":
             header("Seleccionar modelo Whisper")
@@ -296,6 +297,14 @@ def config_menu(config: dict) -> dict:
                 input("  Presiona Enter para continuar...")
 
         elif opt == "8":
+            header("Carpeta de salida")
+            actual = config.get("output_folder") or ""
+            print("  Aquí se guardan las transcripciones.")
+            print("  Deja vacío para guardarlas junto a cada archivo original.\n")
+            nueva = ask("Carpeta de salida", actual).strip().strip('"')
+            config["output_folder"] = str(Path(nueva).expanduser()) if nueva else ""
+
+        elif opt == "9":
             return config
 
 
@@ -308,10 +317,10 @@ def confirm_screen(input_path: Path, config: dict):
     lang = config.get("language") or "auto-detección"
     token_display = mask_token(config.get("hf_token")) or "No configurado (sin identificar hablantes)"
     size_mb = input_path.stat().st_size / 1_048_576
-    out_path = input_path.with_suffix(engine.EXT_MAP[config["format"]])
+    out_path = engine.output_dir_for(input_path, config) / (input_path.stem + engine.EXT_MAP[config["format"]])
 
     print(f"  Archivo entrada  :  {input_path.name}  ({size_mb:.1f} MB)")
-    print(f"  Archivo salida   :  {out_path.name}")
+    print(f"  Archivo salida   :  {out_path}")
     print(f"  Modelo Whisper   :  {config['model']}")
     print(f"  Idioma           :  {lang}")
     print(f"  Formato salida   :  {config['format'].upper()}")

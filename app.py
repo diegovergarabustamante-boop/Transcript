@@ -74,6 +74,8 @@ class Api:
             "max_speakers": c.get("max_speakers"),
             "has_token": bool(c.get("hf_token")),
             "token_masked": engine.mask_token(c.get("hf_token")),
+            "input_folder": c.get("input_folder") or "",
+            "output_folder": c.get("output_folder") or "",
         }
 
     # ── Estado inicial ─────────────────────────────────────────────────────
@@ -91,6 +93,54 @@ class Api:
 
     def get_system_info(self):
         return engine.get_system_info()
+
+    # ── Carpetas ───────────────────────────────────────────────────────────
+    def list_media(self):
+        """Audios y videos de la carpeta de entrada (para la biblioteca)."""
+        folder = self._config.get("input_folder") or ""
+        p = Path(folder)
+        if not p.is_dir():
+            return {"folder": folder, "items": [], "error": "La carpeta no existe o no es accesible."}
+        return {"folder": str(p), "items": engine.list_media(p, self._config), "error": None}
+
+    def pick_folder(self, kind: str):
+        """Abre el selector de carpetas. kind = 'input' (videos) o 'output' (transcripciones)."""
+        key = "input_folder" if kind == "input" else "output_folder"
+        start = self._config.get(key) or self._config.get("input_folder") or str(Path.home())
+        if not Path(start).is_dir():
+            start = str(Path.home())
+        dialog_type = getattr(getattr(webview, "FileDialog", None), "FOLDER", None)
+        if dialog_type is None:
+            dialog_type = webview.FOLDER_DIALOG
+        result = self._window.create_file_dialog(dialog_type, directory=start)
+        if not result:
+            return None
+        self._config[key] = str(Path(result[0]))
+        engine.save_config(self._config)
+        return self._public_config()
+
+    def set_output_next_to_source(self):
+        """Guardar cada transcripción junto a su archivo original."""
+        self._config["output_folder"] = ""
+        engine.save_config(self._config)
+        return self._public_config()
+
+    def open_folder(self, kind: str):
+        """Abre en el Explorador la carpeta de entrada o salida (la crea si hace falta)."""
+        key = "input_folder" if kind == "input" else "output_folder"
+        folder = self._config.get(key)
+        if not folder:
+            return False
+        p = Path(folder)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return False
+        if os.name == "nt":
+            os.startfile(str(p))  # noqa: S606
+        else:
+            webbrowser.open(str(p))
+        return True
 
     # ── Archivos ───────────────────────────────────────────────────────────
     def pick_file(self):
@@ -182,8 +232,6 @@ class Api:
             return {"ok": False, "error": "FFmpeg no está instalado. Instálalo con:  "
                                           "winget install --id Gyan.FFmpeg -e"}
         self.save_settings(settings or {})
-        self._config["input_folder"] = str(Path(path).parent)
-        engine.save_config(self._config)
 
         self._cancel.clear()
         self._busy = True
@@ -195,8 +243,12 @@ class Api:
         return True
 
     def _worker(self, path: str):
+        def emit(info: dict):
+            info["text"] = engine.describe_progress(info)  # frase lista para el registro
+            self._push("onProgress", info)
+
         reporter = engine.ProgressReporter(
-            emit=lambda info: self._push("onProgress", info),
+            emit=emit,
             interval=1.0,
             cancel_event=self._cancel,
         )

@@ -38,33 +38,49 @@
         <div class="left">
           <div class="hero">
             <h1>Convierte voz en <span>texto</span>, con hablantes</h1>
-            <p>Transcribe audio o video y separa quién dijo qué. Todo se procesa en tu PC.</p>
           </div>
 
-          <div class="drop" id="drop" tabindex="0">
-            <div>
-              <div class="orb">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
+          <!-- Carpetas de entrada y salida -->
+          <div class="card folders">
+            <div class="frow">
+              <div class="fico in"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg></div>
+              <div class="fmeta">
+                <div class="flabel">Carpeta con tus videos y audios</div>
+                <div class="fpath" id="inPath" title=""></div>
               </div>
-              <h2 id="dropTitle">Suelta tu audio o video aquí</h2>
-              <p>o haz clic para elegir un archivo</p>
-              <div class="formats" id="formatTags"></div>
+              <button class="btn sm" id="btnInPick">Cambiar</button>
+              <button class="btn sm ghost" id="btnInOpen" title="Abrir en el Explorador">Abrir</button>
+            </div>
+            <div class="frow">
+              <div class="fico out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg></div>
+              <div class="fmeta">
+                <div class="flabel">Las transcripciones se guardan en <a class="inline" id="lnkSameFolder">· guardar junto a cada archivo</a></div>
+                <div class="fpath" id="outPath" title=""></div>
+              </div>
+              <button class="btn sm" id="btnOutPick">Cambiar</button>
+              <button class="btn sm ghost" id="btnOutOpen" title="Abrir en el Explorador">Abrir</button>
             </div>
           </div>
 
-          <div class="card file-card" id="fileCard">
-            <div class="file-ico" id="fileIco"></div>
-            <div class="file-meta">
-              <div class="file-name" id="fileName"></div>
-              <div class="file-sub" id="fileSub"></div>
+          <!-- Biblioteca: archivos de la carpeta de entrada -->
+          <div class="card library">
+            <div class="lib-head">
+              <div class="lib-title">Archivos de la carpeta <span class="count" id="libCount"></span></div>
+              <input class="search" id="libSearch" type="search" placeholder="Buscar…" autocomplete="off">
+              <button class="btn sm ghost" id="btnRefresh" title="Actualizar lista">⟳</button>
             </div>
-            <button class="btn sm" id="btnChange">Cambiar</button>
+            <div class="lib-list" id="libList"></div>
+            <div class="drop" id="drop" tabindex="0">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
+              <span id="dropTitle">¿Otro archivo? Arrástralo aquí o haz clic para buscarlo</span>
+            </div>
           </div>
 
           <button class="btn primary" id="btnStart" disabled>
             <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13a1 1 0 001.5.86l10.5-6.5a1 1 0 000-1.72L9.5 4.64A1 1 0 008 5.5z"/></svg>
             Iniciar transcripción
           </button>
+          <div class="start-hint" id="selHint">Elige un archivo de la lista para empezar</div>
           <div class="start-hint" id="startHint"></div>
         </div>
 
