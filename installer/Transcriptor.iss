@@ -37,7 +37,8 @@ WizardStyle=modern
 UsePreviousAppDir=yes
 DisableDirPage=auto
 CloseApplications=yes
-RestartApplications=yes
+; No reiniciar por Restart Manager: lo abre la sección [Run] (también en /SILENT)
+RestartApplications=no
 ; El primer arranque descarga varios GB (PyTorch, modelos): avisar si hay poco espacio
 ExtraDiskSpaceRequired=6000000000
 MinVersion=10.0
@@ -63,7 +64,8 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\python\pythonw.exe"; Paramet
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app\app.py"""; WorkingDir: "{app}\app"; IconFilename: "{app}\app\assets\icon.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app\app.py"""; WorkingDir: "{app}\app"; Description: "Abrir {#AppName} ahora"; Flags: nowait postinstall skipifsilent
+; Sin skipifsilent → también se reabre tras actualizar en silencio desde la app
+Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app\app.py"""; WorkingDir: "{app}\app"; Description: "Abrir {#AppName} ahora"; Flags: nowait postinstall
 
 [UninstallDelete]
 ; Lo que la app instala por su cuenta después (PyTorch, FFmpeg...) no lo conoce el instalador

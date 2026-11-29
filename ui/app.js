@@ -269,6 +269,7 @@ function renderFolders() {
 
 const fmtDate = (ts) => new Date(ts * 1000).toLocaleDateString("es", { day: "2-digit", month: "short", year: "numeric" });
 let libItems = [];
+const previewCache = {}; // path -> {duration_label, thumb_url, ...}
 
 async function loadLibrary() {
   const res = await api.list_media();
@@ -279,10 +280,49 @@ async function loadLibrary() {
   for (const p of [...state.selected.keys()]) {
     if (!alive.has(p)) state.selected.delete(p);
   }
+  // Limpiar previews de rutas que ya no existen
+  Object.keys(previewCache).forEach((p) => { if (!alive.has(p)) delete previewCache[p]; });
   state.file = selectedList()[0] || null;
   renderLibrary();
   renderSelection();
   refreshEtaHint();
+  requestPreviews(libItems.map((i) => i.path));
+}
+function requestPreviews(paths) {
+  const need = (paths || []).filter((p) => p && !previewCache[p]);
+  if (!need.length || !api.get_media_previews) return;
+  api.get_media_previews(need);
+}
+function applyPreviewToRow(path, prev) {
+  const row = $$("#libList .item").find((r) => r.dataset.path === path);
+  if (!row) return;
+  const thumb = $(".thumb", row);
+  const dur = $(".dur", thumb);
+  const meta = $("small", row);
+  if (dur && prev.duration_label) dur.textContent = prev.duration_label;
+  if (prev.thumb_url) {
+    let img = $("img", thumb);
+    if (!img) {
+      img = document.createElement("img");
+      img.alt = "";
+      thumb.insertBefore(img, thumb.firstChild);
+      const svg = $("svg", thumb);
+      if (svg) svg.style.display = "none";
+    }
+    img.src = prev.thumb_url;
+  }
+  if (meta) {
+    const it = libItems.find((x) => x.path === path);
+    if (it) {
+      const bits = [
+        it.kind === "video" ? "VIDEO" : "AUDIO",
+        prev.duration_label || null,
+        `${it.size_mb} MB`,
+        fmtDate(it.mtime),
+      ].filter(Boolean);
+      meta.textContent = bits.join(" · ");
+    }
+  }
 }
 function renderLibrary() {
   const list = $("#libList");
@@ -308,21 +348,51 @@ function renderLibrary() {
   items.forEach((it) => {
     const row = document.createElement("div");
     const on = state.selected.has(it.path);
+    const prev = previewCache[it.path] || {};
     row.className = "item" + (on ? " sel" : "");
     row.dataset.path = it.path;
+    const bits = [
+      it.kind === "video" ? "VIDEO" : "AUDIO",
+      prev.duration_label || null,
+      `${it.size_mb} MB`,
+      fmtDate(it.mtime),
+    ].filter(Boolean);
     row.innerHTML = `<div class="chk">${ICON_CHECK}</div>
-      <div class="ic">${it.kind === "video" ? ICON_VIDEO : ICON_AUDIO}</div>
-      <div class="nm"><b></b><small>${it.kind === "video" ? "VIDEO" : "AUDIO"} · ${it.size_mb} MB · ${fmtDate(it.mtime)}</small></div>
-      ${it.done ? '<span class="badge done" title="Ya existe una transcripción de este archivo">✓ transcrito</span>' : ""}`;
+      <div class="thumb">${it.kind === "video" ? ICON_VIDEO : ICON_AUDIO}<span class="dur"></span></div>
+      <div class="nm"><b></b><small></small></div>
+      ${it.done ? '<span class="badge view" title="Ver video y transcripción">Ver</span>' : ""}`;
     $("b", row).textContent = it.name;
+    $("small", row).textContent = bits.join(" · ");
+    if (prev.duration_label) $(".dur", row).textContent = prev.duration_label;
+    if (prev.thumb_url) {
+      const thumb = $(".thumb", row);
+      const img = document.createElement("img");
+      img.alt = "";
+      img.src = prev.thumb_url;
+      thumb.insertBefore(img, thumb.firstChild);
+      const svg = $("svg", thumb);
+      if (svg) svg.style.display = "none";
+    }
     const info = { path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind };
+    const viewBtn = $(".badge.view", row);
+    if (viewBtn) {
+      viewBtn.onclick = (e) => {
+        e.stopPropagation();
+        openResultFromLibrary(it.path);
+      };
+    }
     row.onclick = (e) => {
-      // Clic normal = alternar; Shift = solo este (exclusivo)
+      if (e.target.closest(".badge.view")) return;
       toggleSelect(info, { exclusive: e.shiftKey });
     };
-    row.ondblclick = () => { setSelection([info]); startJob(); };
+    row.ondblclick = () => {
+      if (it.done) openResultFromLibrary(it.path);
+      else { setSelection([info]); startJob(); }
+    };
     list.appendChild(row);
   });
+  // Pedir previews de lo visible (por si filtró la búsqueda)
+  requestPreviews(items.map((i) => i.path));
 }
 function markSelected() {
   $$("#libList .item").forEach((r) => r.classList.toggle("sel", state.selected.has(r.dataset.path)));
@@ -760,6 +830,11 @@ const bridge = {
     setSelection([info]);
     showView("viewHome");
   },
+  onMediaPreview(info) {
+    if (!info || !info.path) return;
+    previewCache[info.path] = info;
+    applyPreviewToRow(info.path, info);
+  },
   onUpdateCheck(info) {
     $("#btnCheckUpd").classList.remove("busy");
     if (!state.update) $("#updBtnText").textContent = "Buscar actualizaciones";
@@ -783,7 +858,7 @@ const bridge = {
   onUpdateReady() {
     state.updating = false;
     $("#updTitle").textContent = "Instalando actualización…";
-    $("#updSub").textContent = "La ventana se cerrará. Abre Transcriptor de nuevo cuando termine (unos segundos).";
+    $("#updSub").textContent = "La ventana se cerrará y la app se reabrirá sola al terminar (unos segundos).";
     $("#updProgText").textContent = "100%";
     $("#updBar").classList.remove("idle");
     $("div", $("#updBar")).style.width = "100%";
@@ -806,7 +881,7 @@ const bridge = {
 };
 window.__bridge = bridge;
 
-/* ─────────────────────────── resultado ─────────────────────────── */
+/* ─────────────────────────── resultado / visor ─────────────────────────── */
 function speakerColor(spk) {
   if (!spk) return "#8b97ad";
   if (!state.speakerColors[spk]) {
@@ -818,52 +893,182 @@ function hexToRgba(hex, a) {
   const n = parseInt(hex.slice(1), 16);
   return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
 }
-function renderResult(res) {
-  state.result = res;
-  state.resultGroups = res.groups || [];
-  state.speakerColors = {};
-  (res.speakers || []).forEach((s) => speakerColor(s));
 
-  $("#resTitle").textContent = `Transcripción completada en ${clock(res.elapsed)}`;
-  $("#resPath").textContent = res.output_path;
+function displayName(spk) {
+  if (!spk) return "HABLANTE";
+  return (state.speakerNames && state.speakerNames[spk]) || spk;
+}
 
+function setMediaPlayer(res) {
+  const player = $("#mediaPlayer");
+  const fallback = $("#mediaFallback");
+  player.pause();
+  player.removeAttribute("src");
+  player.load();
+  const url = res.media_url || "";
+  if (!url) {
+    player.hidden = true;
+    fallback.hidden = false;
+    return;
+  }
+  player.hidden = false;
+  fallback.hidden = true;
+  player.src = url;
+  player.onerror = () => { player.hidden = true; fallback.hidden = false; };
+}
+
+function renderSpeakerEditor(speakers) {
   const legend = $("#legend");
+  const saveBtn = $("#btnSaveNames");
   legend.innerHTML = "";
-  if ((res.speakers || []).length) {
-    res.speakers.forEach((s) => {
-      const c = speakerColor(s);
-      const p = document.createElement("span");
-      p.className = "spk-pill";
-      p.style.cssText = `color:${c};border-color:${hexToRgba(c, .4)};background:${hexToRgba(c, .1)}`;
-      p.innerHTML = `<i style="background:${c};box-shadow:0 0 8px ${c}"></i>${s}`;
-      legend.appendChild(p);
-    });
-  } else {
-    const p = document.createElement("span");
+  state.speakerNames = state.speakerNames || {};
+  if (!(speakers || []).length) {
+    saveBtn.style.display = "none";
+    const p = document.createElement("div");
     p.className = "chip warn";
-    p.innerHTML = '<span class="dot"></span>Un solo hablante — configura el token para identificar hablantes';
+    p.style.alignSelf = "flex-start";
+    p.innerHTML = '<span class="dot"></span>Sin hablantes identificados — configura el token en el inicio';
     p.onclick = () => { showView("viewHome"); openTokenModal(); };
     legend.appendChild(p);
+    return;
   }
+  saveBtn.style.display = "";
+  speakers.forEach((s) => {
+    if (!state.speakerNames[s]) state.speakerNames[s] = s;
+    const c = speakerColor(s);
+    const row = document.createElement("div");
+    row.className = "spk-row";
+    row.innerHTML = `<span class="dot" style="background:${c};box-shadow:0 0 8px ${c}"></span>
+      <div class="meta"><div class="id"></div><input type="text" spellcheck="false" autocomplete="off"></div>`;
+    $(".id", row).textContent = s.startsWith("SPEAKER_") ? `ID original: ${s}` : "Hablante";
+    const inp = $("input", row);
+    inp.value = state.speakerNames[s];
+    inp.placeholder = s;
+    inp.oninput = () => {
+      state.speakerNames[s] = inp.value;
+      state.namesDirty = true;
+      // Actualiza etiquetas en el texto al vuelo
+      $$("#transcript .seg-row").forEach((el) => {
+        if (el.dataset.speaker === s) $(".who", el).textContent = displayName(s) || s;
+      });
+    };
+    legend.appendChild(row);
+  });
+}
 
+function renderTranscriptBody() {
   const box = $("#transcript");
   box.innerHTML = "";
   state.resultGroups.forEach((g) => {
-    const c = speakerColor(g.speaker);
+    const spk = g.speaker;
+    const c = speakerColor(spk || "HABLANTE");
     const row = document.createElement("div");
     row.className = "seg-row";
+    row.dataset.speaker = spk || "";
+    row.dataset.start = String(g.start || 0);
     row.style.setProperty("--c", c);
     row.innerHTML = '<div class="seg-time"></div><div class="seg-body"><div class="who"></div><div class="txt"></div></div>';
     $(".seg-time", row).textContent = clock(g.start);
-    $(".who", row).textContent = g.speaker || "HABLANTE";
+    $(".who", row).textContent = displayName(spk);
     $(".txt", row).textContent = g.text;
+    row.onclick = () => {
+      $$("#transcript .seg-row").forEach((el) => el.classList.remove("active"));
+      row.classList.add("active");
+      const player = $("#mediaPlayer");
+      if (!player.hidden && player.src) {
+        try {
+          player.currentTime = Math.max(0, Number(g.start) || 0);
+          player.play().catch(() => {});
+        } catch { /* ignore */ }
+      }
+    };
     box.appendChild(row);
   });
-  if (!state.resultGroups.length) box.innerHTML = '<div class="seg-row"><div></div><div class="seg-body"><div class="txt">(sin transcripción)</div></div></div>';
+  if (!state.resultGroups.length) {
+    box.innerHTML = '<div class="seg-row"><div></div><div class="seg-body"><div class="txt">(sin transcripción)</div></div></div>';
+  }
   box.scrollTop = 0;
 }
+
+function renderResult(res) {
+  state.result = res;
+  state.resultGroups = res.groups || [];
+  state.resultSegments = res.segments || null;
+  state.speakerColors = {};
+  state.speakerNames = {};
+  state.namesDirty = false;
+  (res.speakers || []).forEach((s) => {
+    speakerColor(s);
+    state.speakerNames[s] = s;
+  });
+
+  const title = res.from_library
+    ? (res.name || "Transcripción")
+    : (res.elapsed != null ? `Completada en ${clock(res.elapsed)}` : "Transcripción");
+  $("#resTitle").textContent = title;
+  $("#resPath").textContent = res.output_path || "";
+
+  setMediaPlayer(res);
+  renderSpeakerEditor(res.speakers || []);
+  renderTranscriptBody();
+}
+
+async function openResultFromLibrary(mediaPath) {
+  const res = await api.load_result(mediaPath);
+  if (!res.ok) {
+    toast(res.error || "No se pudo abrir", 4000);
+    return;
+  }
+  renderResult(res);
+  showView("viewResult");
+}
+
+async function saveSpeakerNames() {
+  const res = state.result;
+  if (!res || !res.output_path) return;
+  const mapping = {};
+  Object.keys(state.speakerNames || {}).forEach((k) => {
+    const v = (state.speakerNames[k] || "").trim();
+    if (v && v !== k) mapping[k] = v;
+  });
+  if (!Object.keys(mapping).length) {
+    toast("No hay nombres nuevos que guardar");
+    return;
+  }
+  const r = await api.rename_speakers(
+    res.output_path, mapping, state.resultSegments || null, res.format || null,
+  );
+  if (!r.ok) {
+    toast(r.error || "No se pudo guardar", 4500);
+    return;
+  }
+  // Reconstruir estado con los nuevos nombres (ya aplicados en segmentos)
+  state.result = {
+    ...res,
+    segments: r.segments,
+    groups: r.groups,
+    speakers: r.speakers,
+    output_path: r.output_path,
+    format: r.format,
+  };
+  state.resultSegments = r.segments;
+  state.resultGroups = r.groups;
+  state.speakerColors = {};
+  state.speakerNames = {};
+  (r.speakers || []).forEach((s) => {
+    speakerColor(s);
+    state.speakerNames[s] = s;
+  });
+  state.namesDirty = false;
+  renderSpeakerEditor(r.speakers || []);
+  renderTranscriptBody();
+  toast("Nombres guardados en el archivo ✓");
+  loadLibrary();
+}
+
 async function copyText() {
-  const text = state.resultGroups.map((g) => `[${clock(g.start)}] ${g.speaker || "HABLANTE"}: ${g.text}`).join("\n\n");
+  const text = state.resultGroups.map((g) =>
+    `[${clock(g.start)}] ${displayName(g.speaker)}: ${g.text}`).join("\n\n");
   try { await navigator.clipboard.writeText(text); }
   catch {
     const ta = document.createElement("textarea");
@@ -888,12 +1093,15 @@ function renderBatchResult(res) {
     row.className = "batch-row";
     row.innerHTML = `<div class="st ${r.ok ? "ok" : "bad"}">${r.ok ? "✓ OK" : "✗ Error"}</div>
       <div class="nm"><b></b><small></small></div>
-      <button class="btn sm ghost" ${r.ok ? "" : "disabled"}>Abrir</button>`;
+      <button class="btn sm ghost" ${r.ok ? "" : "disabled"}>Ver</button>`;
     $("b", row).textContent = r.name || "";
     $("small", row).textContent = r.ok ? (r.output_path || "") : (r.error || "").split("\n")[0];
     const b = $("button", row);
-    if (r.ok && r.output_path) {
-      b.onclick = () => api.open_path(r.output_path);
+    if (r.ok) {
+      b.onclick = () => {
+        renderResult(r);
+        showView("viewResult");
+      };
     }
     box.appendChild(row);
   });
@@ -1014,6 +1222,73 @@ function showGpuBanner(s) {
   b.id = "gpuBanner";
 }
 
+/* ─────────────────────────── tooltips (?) ─────────────────────────── */
+function wireTips() {
+  const bubble = $("#tipBubble");
+  if (!bubble) return;
+  let active = null;
+  let hideTimer = null;
+
+  const hide = () => {
+    bubble.classList.remove("show", "above", "below");
+    bubble.hidden = true;
+    if (active && active.classList) active.classList.remove("active");
+    active = null;
+  };
+
+  const place = (el) => {
+    const text = el.getAttribute("data-tip");
+    if (!text) return;
+    clearTimeout(hideTimer);
+    if (active && active !== el && active.classList) active.classList.remove("active");
+    active = el;
+    if (el.classList.contains("tip")) el.classList.add("active");
+    bubble.textContent = text;
+    bubble.hidden = false;
+    bubble.classList.remove("show", "above", "below");
+    // Posicionar tras medir
+    const r = el.getBoundingClientRect();
+    const pad = 10;
+    const bw = bubble.offsetWidth || 260;
+    const bh = bubble.offsetHeight || 60;
+    let left = r.left + r.width / 2 - bw / 2;
+    left = Math.max(pad, Math.min(left, window.innerWidth - bw - pad));
+    const spaceBelow = window.innerHeight - r.bottom;
+    const below = spaceBelow >= bh + 14 || r.top < bh + 14;
+    let top = below ? r.bottom + 10 : r.top - bh - 10;
+    top = Math.max(pad, Math.min(top, window.innerHeight - bh - pad));
+    bubble.style.left = `${Math.round(left)}px`;
+    bubble.style.top = `${Math.round(top)}px`;
+    const anchorX = r.left + r.width / 2 - left;
+    bubble.style.setProperty("--arrow-x", `${Math.round(Math.max(12, Math.min(bw - 12, anchorX)))}px`);
+    bubble.classList.add(below ? "below" : "above", "show");
+  };
+
+  document.addEventListener("pointerover", (e) => {
+    const el = e.target.closest && e.target.closest("[data-tip]");
+    if (!el) return;
+    place(el);
+  });
+  document.addEventListener("pointerout", (e) => {
+    const el = e.target.closest && e.target.closest("[data-tip]");
+    if (!el) return;
+    const to = e.relatedTarget;
+    if (to && el.contains(to)) return;
+    hideTimer = setTimeout(hide, 100);
+  });
+  document.addEventListener("focusin", (e) => {
+    const el = e.target.closest && e.target.closest("[data-tip]");
+    if (el) place(el);
+  });
+  document.addEventListener("focusout", () => { hideTimer = setTimeout(hide, 100); });
+  document.addEventListener("scroll", hide, true);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") hide(); });
+  // El ? no debe disparar el clic del padre (token, botones, etc.)
+  document.addEventListener("click", (e) => {
+    if (e.target.closest && e.target.closest(".tip")) e.stopPropagation();
+  }, true);
+}
+
 /* ─────────────────────────── ventana ─────────────────────────── */
 function wireWindow() {
   $("#wMin").onclick = () => api.win_minimize();
@@ -1024,6 +1299,7 @@ function wireWindow() {
 
 function wireEvents() {
   const drop = $("#drop");
+  drop.setAttribute("data-tip", "Arrastra aquí un video o audio que no esté en la carpeta, o haz clic para buscarlo en el disco.");
   drop.onclick = pickFile;
   drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") pickFile(); };
   ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
@@ -1067,7 +1343,12 @@ function wireEvents() {
   $("#btnOpen").onclick = () => api.open_path(state.result.output_path);
   $("#btnReveal").onclick = () => api.reveal_path(state.result.output_path);
   $("#btnCopy").onclick = copyText;
-  $("#btnNew").onclick = () => showView("viewHome");
+  $("#btnSaveNames").onclick = saveSpeakerNames;
+  $("#btnNew").onclick = () => {
+    const p = $("#mediaPlayer");
+    try { p.pause(); } catch { /* ignore */ }
+    showView("viewHome");
+  };
 
   $("#btnSetupStart").onclick = startSetup;
   $("#btnSetupCancel").onclick = () => { api.cancel_setup(); $("#btnSetupCancel").disabled = true; setupLog("Cancelando…", "warn"); };
@@ -1089,6 +1370,7 @@ async function boot() {
   $("#ver").textContent = "v" + state.init.version;
   wireWindow();
   wireEvents();
+  wireTips();
   renderSettings();
   renderFolders();
   renderSelection();
@@ -1118,6 +1400,22 @@ function installMock() {
   ].map(([name, kind, size_mb, d, done]) => ({ path: "C:/Videos/" + name, name, kind, size_mb, mtime: now - d * 86400, done }));
   window.pywebview = { api: {
     list_media: async () => ({ folder: cfg.input_folder, items: mockItems, error: null }),
+    get_media_previews: async (paths) => {
+      (async () => {
+        for (const p of paths || []) {
+          await sleep(120);
+          const name = String(p).split(/[/\\]/).pop() || "";
+          const isVid = /\.(mp4|mkv|mov|webm)$/i.test(name);
+          window.__bridge.onMediaPreview({
+            path: p, kind: isVid ? "video" : "audio",
+            duration: 180 + Math.random() * 600,
+            duration_label: isVid ? "12:34" : "3:05",
+            thumb_url: null, error: null,
+          });
+        }
+      })();
+      return { ok: true, count: (paths || []).length };
+    },
     pick_folder: async () => ({ ...cfg }), open_folder: async () => true,
     set_output_next_to_source: async () => { cfg.output_folder = ""; return { ...cfg }; },
     get_init: async () => ({
@@ -1136,6 +1434,31 @@ function installMock() {
     verify_token: async () => { await sleep(700); return { valid: true, user: "Diego1329", models: { "pyannote/speaker-diarization-community-1": true, "pyannote/speaker-diarization-3.1": true, "pyannote/segmentation-3.0": false } }; },
     open_url: () => {}, open_path: () => {}, reveal_path: () => {}, cancel: () => {},
     cancel_setup: () => {}, restart_app: () => { location.search = ""; },
+    load_result: async (mediaPath) => ({
+      ok: true, path: mediaPath, name: String(mediaPath).split(/[/\\]/).pop(),
+      kind: "video", media_url: "", from_library: true, format: "txt",
+      output_path: "D:/out/demo.txt",
+      speakers: ["SPEAKER_00", "SPEAKER_01"],
+      segments: [
+        { speaker: "SPEAKER_00", start: 0, end: 8, text: "Buenas, ¿se escucha?" },
+        { speaker: "SPEAKER_01", start: 9, end: 20, text: "Sí, adelante." },
+      ],
+      groups: [
+        { speaker: "SPEAKER_00", start: 0, text: "Buenas, ¿se escucha?" },
+        { speaker: "SPEAKER_01", start: 9, text: "Sí, adelante." },
+      ],
+    }),
+    rename_speakers: async (_path, mapping, segments) => {
+      const segs = (segments || []).map((s) => ({
+        ...s, speaker: mapping[s.speaker] || s.speaker,
+      }));
+      const speakers = [...new Set(segs.map((s) => s.speaker).filter(Boolean))];
+      return {
+        ok: true, output_path: _path, format: "txt", segments: segs,
+        groups: segs.map((s) => ({ speaker: s.speaker, start: s.start, text: s.text })),
+        speakers,
+      };
+    },
     estimate_batch: async (paths) => {
       await sleep(200);
       const items = (paths || []).map((p, i) => ({

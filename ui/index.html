@@ -21,11 +21,11 @@
       <span>Transcriptor</span><span class="ver" id="ver"></span>
     </div>
     <div class="spacer"></div>
-    <button class="chip check-upd pywebview-no-drag" id="btnCheckUpd" title="Buscar actualizaciones en GitHub">
+    <button class="chip check-upd pywebview-no-drag" id="btnCheckUpd" data-tip="Consulta GitHub por si hay una versión nueva e instala la actualización sin que tengas que descargar nada a mano.">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-3-6.7"/><path d="M21 3v6h-6"/></svg>
       <span id="updBtnText">Buscar actualizaciones</span>
     </button>
-    <div class="chip" id="gpuChip"><span class="dot"></span><span id="gpuText">Detectando hardware…</span></div>
+    <div class="chip" id="gpuChip" data-tip="Indica si la app usará tu GPU NVIDIA (rápido) o solo el procesador (más lento)."><span class="dot"></span><span id="gpuText">Detectando hardware…</span></div>
     <div class="winbtns">
       <button class="winbtn" id="wMin" title="Minimizar"><svg viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
       <button class="winbtn" id="wMax" title="Maximizar"><svg viewBox="0 0 12 12" fill="none"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.4" stroke="currentColor" stroke-width="1.3"/></svg></button>
@@ -64,31 +64,31 @@
             <div class="frow">
               <div class="fico in"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg></div>
               <div class="fmeta">
-                <div class="flabel">Carpeta con tus videos y audios</div>
+                <div class="flabel">Carpeta con tus videos y audios <button type="button" class="tip" data-tip="Aquí se listan los audios y videos que puedes transcribir. Elige la carpeta donde los guardas (por ejemplo Videos o Descargas).">?</button></div>
                 <div class="fpath" id="inPath" title=""></div>
               </div>
-              <button class="btn sm" id="btnInPick">Cambiar</button>
-              <button class="btn sm ghost" id="btnInOpen" title="Abrir en el Explorador">Abrir</button>
+              <button class="btn sm" id="btnInPick" data-tip="Cambia la carpeta de donde se leen tus videos y audios.">Cambiar</button>
+              <button class="btn sm ghost" id="btnInOpen" data-tip="Abre esa carpeta en el Explorador de Windows.">Abrir</button>
             </div>
             <div class="frow">
               <div class="fico out"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg></div>
               <div class="fmeta">
-                <div class="flabel">Las transcripciones se guardan en <a class="inline" id="lnkSameFolder">· guardar junto a cada archivo</a></div>
+                <div class="flabel">Las transcripciones se guardan en <button type="button" class="tip" data-tip="Carpeta donde se escriben los archivos de texto (.txt, .json o .srt). Si eliges «junto a cada archivo», el resultado queda al lado del video original.">?</button> <a class="inline" id="lnkSameFolder">· guardar junto a cada archivo</a></div>
                 <div class="fpath" id="outPath" title=""></div>
               </div>
-              <button class="btn sm" id="btnOutPick">Cambiar</button>
-              <button class="btn sm ghost" id="btnOutOpen" title="Abrir en el Explorador">Abrir</button>
+              <button class="btn sm" id="btnOutPick" data-tip="Elige otra carpeta para guardar las transcripciones.">Cambiar</button>
+              <button class="btn sm ghost" id="btnOutOpen" data-tip="Abre la carpeta de salida en el Explorador.">Abrir</button>
             </div>
           </div>
 
           <!-- Biblioteca: archivos de la carpeta de entrada -->
           <div class="card library">
             <div class="lib-head">
-              <div class="lib-title">Archivos de la carpeta <span class="count" id="libCount"></span></div>
-              <input class="search" id="libSearch" type="search" placeholder="Buscar…" autocomplete="off">
-              <button class="btn sm ghost" id="btnSelAll" title="Seleccionar todos los visibles">Todos</button>
-              <button class="btn sm ghost" id="btnSelNone" title="Quitar selección">Ninguno</button>
-              <button class="btn sm ghost" id="btnRefresh" title="Actualizar lista">⟳</button>
+              <div class="lib-title">Archivos de la carpeta <button type="button" class="tip" data-tip="Marca uno o varios archivos (clic). Shift+clic deja solo ese. Los que ya tienen transcripción muestran Ver: abre el video y el texto. Doble clic abre el visor si ya está transcrito, o inicia la transcripción si no.">?</button> <span class="count" id="libCount"></span></div>
+              <input class="search" id="libSearch" type="search" placeholder="Buscar…" autocomplete="off" data-tip="Filtra la lista por nombre de archivo.">
+              <button class="btn sm ghost" id="btnSelAll" data-tip="Selecciona todos los archivos visibles (según el filtro de búsqueda).">Todos</button>
+              <button class="btn sm ghost" id="btnSelNone" data-tip="Quita la selección de todos los archivos.">Ninguno</button>
+              <button class="btn sm ghost" id="btnRefresh" data-tip="Vuelve a leer la carpeta (miniaturas, duración y archivos nuevos).">⟳</button>
             </div>
             <div class="lib-list" id="libList"></div>
             <div class="drop" id="drop" tabindex="0">
@@ -97,45 +97,45 @@
             </div>
           </div>
 
-          <button class="btn primary" id="btnStart" disabled>
+          <button class="btn primary" id="btnStart" disabled data-tip="Pone en cola los archivos seleccionados y los transcribe uno tras otro. Debajo verás una estimación de cuánto puede tardar.">
             <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13a1 1 0 001.5.86l10.5-6.5a1 1 0 000-1.72L9.5 4.64A1 1 0 008 5.5z"/></svg>
             <span id="btnStartLabel">Iniciar transcripción</span>
           </button>
           <div class="start-hint" id="selHint">Marca uno o varios archivos de la lista para empezar</div>
-          <div class="start-hint" id="etaHint"></div>
+          <div class="start-hint" id="etaHint" data-tip="Estimación orientativa según el modelo, si usas GPU y la duración del audio. Se afina sola después de cada trabajo."></div>
           <div class="start-hint" id="startHint"></div>
         </div>
 
         <aside class="card settings">
-          <h3>Ajustes</h3>
+          <h3>Ajustes <button type="button" class="tip" data-tip="Estos valores se guardan y se usan en la próxima transcripción. Cámbialos antes de pulsar Iniciar.">?</button></h3>
 
           <div class="field">
-            <div class="field-head"><label>Modelo de Whisper</label><span class="note" id="modelNote"></span></div>
+            <div class="field-head"><label>Modelo de Whisper <button type="button" class="tip" data-tip="Motor de IA que convierte voz en texto. Más grande = más preciso y más lento, y usa más memoria. «small» suele ser el mejor equilibrio.">?</button></label><span class="note" id="modelNote"></span></div>
             <div class="models" id="models"></div>
             <div class="model-desc" id="modelDesc"></div>
           </div>
 
           <div class="field">
-            <label for="lang">Idioma del audio</label>
+            <label for="lang">Idioma del audio <button type="button" class="tip" data-tip="Si sabes el idioma, fíjalo: mejora la precisión. «Detectar automáticamente» sirve cuando mezclas idiomas o no estás seguro.">?</button></label>
             <select id="lang"></select>
           </div>
 
           <div class="field">
-            <label>Formato de salida</label>
+            <label>Formato de salida <button type="button" class="tip" data-tip="TXT: texto legible por hablante. JSON: datos con tiempos exactos (para programas). SRT: subtítulos compatibles con reproductores de video.">?</button></label>
             <div class="seg" id="formatSeg"></div>
           </div>
 
           <div class="field">
-            <div class="field-head"><label>Cantidad de hablantes</label><span class="note">vacío = automático</span></div>
+            <div class="field-head"><label>Cantidad de hablantes <button type="button" class="tip" data-tip="Si sabes cuántas personas hablan (por ejemplo 2 en una entrevista), indícalo: ayuda a separar mejor las voces. Déjalo vacío para que se detecte solo.">?</button></label><span class="note">vacío = automático</span></div>
             <div class="two">
-              <div class="num"><input type="number" min="1" max="20" id="minSp" placeholder="auto"><small>Mínimo</small></div>
-              <div class="num"><input type="number" min="1" max="20" id="maxSp" placeholder="auto"><small>Máximo</small></div>
+              <div class="num"><input type="number" min="1" max="20" id="minSp" placeholder="auto" data-tip="Número mínimo de personas que esperas oír."><small>Mínimo</small></div>
+              <div class="num"><input type="number" min="1" max="20" id="maxSp" placeholder="auto" data-tip="Número máximo de personas. Si conoces el exacto, pon el mismo en mínimo y máximo."><small>Máximo</small></div>
             </div>
           </div>
 
           <div class="field">
-            <label>Identificar hablantes</label>
-            <div class="token-card" id="tokenCard">
+            <label>Identificar hablantes <button type="button" class="tip" data-tip="Con un token gratis de HuggingFace la app separa quién habla en cada momento. Sin token transcribe igual, pero todo sale como un solo hablante.">?</button></label>
+            <div class="token-card" id="tokenCard" data-tip="Abre la guía para crear la cuenta, aceptar los modelos y pegar tu token.">
               <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2L20 3M16 7l3 3"/></svg></div>
               <div><div class="t" id="tokenTitle"></div><div class="s" id="tokenSub"></div></div>
               <div class="go">›</div>
@@ -155,17 +155,17 @@
               <circle class="track" cx="100" cy="100" r="88"/>
               <circle class="bar" id="ringBar" cx="100" cy="100" r="88"/>
             </svg>
-            <div class="center"><div class="pct"><span id="pctNum">0</span><small>%</small></div><div class="lbl">progreso total</div></div>
+            <div class="center" data-tip="Avance global: combina la etapa actual y, si hay cola, el archivo dentro del lote."><div class="pct"><span id="pctNum">0</span><small>%</small></div><div class="lbl">progreso total</div></div>
           </div>
           <div class="stage-info">
             <h2 id="stageTitle">Preparando…</h2>
             <div class="sub" id="stageSub"></div>
             <div class="batch-line" id="batchLine" hidden></div>
             <div class="stat-row">
-              <div class="stat"><div class="k">Transcurrido</div><div class="v" id="elapsed">00:00</div></div>
-              <div class="stat"><div class="k">Falta etapa</div><div class="v" id="etaStage">—</div></div>
-              <div class="stat"><div class="k">Falta archivo</div><div class="v" id="etaJob">—</div></div>
-              <div class="stat" id="etaBatchStat" hidden><div class="k">Falta lote</div><div class="v" id="etaBatch">—</div></div>
+              <div class="stat" data-tip="Tiempo que lleva este archivo desde que empezó."><div class="k">Transcurrido</div><div class="v" id="elapsed">00:00</div></div>
+              <div class="stat" data-tip="Tiempo estimado que queda de la etapa actual (audio, transcribir, alinear o hablantes)."><div class="k">Falta etapa</div><div class="v" id="etaStage">—</div></div>
+              <div class="stat" data-tip="Tiempo estimado hasta terminar este archivo completo."><div class="k">Falta archivo</div><div class="v" id="etaJob">—</div></div>
+              <div class="stat" id="etaBatchStat" hidden data-tip="Tiempo estimado para acabar todos los archivos de la cola."><div class="k">Falta lote</div><div class="v" id="etaBatch">—</div></div>
             </div>
             <div class="stage-bar idle" id="stageBar"><div></div></div>
           </div>
@@ -180,32 +180,48 @@
         </div>
 
         <div class="card log-card">
-          <div class="log-head"><span class="live" id="liveDot"></span> Registro en vivo</div>
+          <div class="log-head"><span class="live" id="liveDot"></span> Registro en vivo <button type="button" class="tip" data-tip="Detalle técnico de lo que está haciendo la app (modelos, avisos, errores). Útil si algo falla.">?</button></div>
           <div class="log" id="log"></div>
         </div>
 
-        <div class="prog-actions"><button class="btn danger" id="btnCancel">Cancelar transcripción</button></div>
+        <div class="prog-actions"><button class="btn danger" id="btnCancel" data-tip="Detiene el archivo actual y cancela el resto de la cola. Lo ya guardado se conserva.">Cancelar transcripción</button></div>
       </div>
     </section>
 
-    <!-- ═══════════════ RESULTADO ═══════════════ -->
+    <!-- ═══════════════ RESULTADO / VISOR ═══════════════ -->
     <section class="view" id="viewResult">
-      <div class="result">
+      <div class="result viewer">
         <div class="card res-head">
           <div class="res-ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
           <div class="res-title">
-            <h2 id="resTitle">Transcripción completada</h2>
+            <h2 id="resTitle">Transcripción</h2>
             <p id="resPath"></p>
           </div>
           <div class="res-actions">
-            <button class="btn sm" id="btnOpen">Abrir archivo</button>
-            <button class="btn sm" id="btnReveal">Mostrar en carpeta</button>
-            <button class="btn sm" id="btnCopy">Copiar texto</button>
-            <button class="btn sm primary" id="btnNew" style="font-size:12.5px;padding:7px 14px">Nueva transcripción</button>
+            <button class="btn sm" id="btnOpen" data-tip="Abre el archivo de transcripción con el programa predeterminado de Windows.">Abrir archivo</button>
+            <button class="btn sm" id="btnReveal" data-tip="Muestra el archivo en el Explorador, ya seleccionado.">Mostrar en carpeta</button>
+            <button class="btn sm" id="btnCopy" data-tip="Copia todo el texto de la transcripción al portapapeles.">Copiar texto</button>
+            <button class="btn sm primary" id="btnSaveNames" style="display:none;font-size:12.5px;padding:7px 14px" data-tip="Escribe en el archivo los nombres que pusiste a cada SPEAKER_XX.">Guardar nombres</button>
+            <button class="btn sm primary" id="btnNew" style="font-size:12.5px;padding:7px 14px">Volver</button>
           </div>
         </div>
-        <div class="legend" id="legend"></div>
-        <div class="card transcript" id="transcript"></div>
+
+        <div class="viewer-grid">
+          <div class="card media-pane">
+            <video id="mediaPlayer" controls playsinline preload="metadata"></video>
+            <div class="media-fallback" id="mediaFallback" hidden>No se pudo cargar el medio en el visor. Usa «Abrir archivo».</div>
+          </div>
+          <div class="viewer-side">
+            <div class="spk-edit card" id="spkEdit">
+              <div class="spk-edit-head">
+                <span>Hablantes <button type="button" class="tip" data-tip="La IA etiqueta voces como SPEAKER_00, SPEAKER_01… Aquí les pones nombres reales. «Guardar nombres» actualiza el archivo de transcripción.">?</button></span>
+                <small>Cambia el nombre y pulsa Guardar nombres para actualizar el archivo</small>
+              </div>
+              <div class="spk-edit-list" id="legend"></div>
+            </div>
+            <div class="card transcript" id="transcript"></div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -323,6 +339,7 @@
   </div>
 
   <div id="toast"></div>
+  <div id="tipBubble" role="tooltip" hidden></div>
   <script src="app.js"></script>
 </body>
 </html>

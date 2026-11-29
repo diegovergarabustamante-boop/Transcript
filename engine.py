@@ -26,7 +26,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 
 # Versión de la app (única fuente de verdad; el instalador la lee de aquí)
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 
 # Releases en GitHub: la app consulta la última y se actualiza sola
 GITHUB_OWNER = "diegovergarabustamante-boop"
@@ -56,6 +56,11 @@ except OSError:
 TOKEN_FILE = DATA_DIR / ".hf_token"
 CONFIG_FILE = DATA_DIR / ".transcriber_config.json"
 TIMING_FILE = DATA_DIR / ".timing_stats.json"
+THUMBS_DIR = DATA_DIR / "thumbs"
+try:
+    THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
 
 # Fracción del tiempo total por etapa (audio → ASR → alinear → hablantes)
 STAGE_FRAC_SPK = (0.05, 0.48, 0.12, 0.35)
@@ -376,14 +381,15 @@ def list_media(folder, config: dict, limit: int = 400) -> list:
         except OSError:
             continue
         out_dir = output_dir_for(f, config)
-        done = any((out_dir / (f.stem + ext)).exists() for ext in EXT_MAP.values())
+        transcript = find_transcript_path(f, config)
         items.append({
             "path": str(f),
             "name": f.name,
             "size_mb": round(st.st_size / 1_048_576, 1),
             "kind": "video" if f.suffix.lower() in VIDEO_EXTENSIONS else "audio",
             "mtime": st.st_mtime,
-            "done": done,
+            "done": transcript is not None,
+            "transcript_path": str(transcript) if transcript else None,
         })
     items.sort(key=lambda i: i["mtime"], reverse=True)
     return items[:limit]
@@ -1583,6 +1589,293 @@ def format_output(segments: list, fmt: str) -> str:
     return format_txt(segments)
 
 
+def find_transcript_path(media_path, config: dict):
+    """Ruta del archivo de transcripción más reciente para este medio, o None."""
+    media_path = Path(media_path)
+    out_dir = output_dir_for(media_path, config)
+    cands = []
+    for ext in EXT_MAP.values():
+        p = out_dir / (media_path.stem + ext)
+        if p.is_file():
+            cands.append(p)
+        # También versiones "nombre (2).ext" etc.
+        for extra in out_dir.glob(media_path.stem + " (*)" + ext):
+            if extra.is_file():
+                cands.append(extra)
+    if not cands:
+        return None
+    cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return cands[0]
+
+
+def format_of_path(path) -> str:
+    ext = Path(path).suffix.lower()
+    for fmt, e in EXT_MAP.items():
+        if e == ext:
+            return fmt
+    return "txt"
+
+
+def file_url(path) -> str:
+    """file:///… usable en <video>/<audio> dentro de pywebview."""
+    return Path(path).resolve().as_uri()
+
+
+def _preview_cache_key(path: Path) -> str:
+    import hashlib
+    st = path.stat()
+    raw = f"{path.resolve()}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8", errors="replace")
+    return hashlib.sha1(raw).hexdigest()[:22]
+
+
+def _load_preview_meta(key: str) -> dict:
+    meta = THUMBS_DIR / f"{key}.json"
+    if not meta.is_file():
+        return {}
+    try:
+        return json.loads(meta.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_preview_meta(key: str, data: dict):
+    try:
+        THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+        (THUMBS_DIR / f"{key}.json").write_text(
+            json.dumps(data, ensure_ascii=False), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def extract_video_thumbnail(path, dest: Path, seek_seconds: float = 1.0) -> bool:
+    """Genera un JPG pequeño del fotograma. Devuelve True si salió bien."""
+    path = Path(path)
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    seek = max(0.0, float(seek_seconds or 0))
+    kwargs = {"capture_output": True, "timeout": 45}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000
+    # -ss antes de -i: más rápido; scale a ancho ~180px
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", f"{seek:.2f}", "-i", str(path),
+        "-frames:v", "1",
+        "-vf", "scale=180:-2",
+        "-q:v", "4",
+        str(dest),
+    ]
+    try:
+        r = subprocess.run(cmd, **kwargs)
+        if r.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+            return True
+    except Exception:
+        pass
+    # Reintento desde el inicio (videos muy cortos)
+    if seek > 0:
+        try:
+            cmd[cmd.index("-ss") + 1] = "0"
+            r = subprocess.run(cmd, **kwargs)
+            return r.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
+        except Exception:
+            pass
+    return False
+
+
+def media_preview(path) -> dict:
+    """
+    Duración + miniatura (solo video). Usa caché en DATA_DIR/thumbs.
+    {path, kind, duration, duration_label, thumb_url, error}
+    """
+    path = Path(path)
+    out = {
+        "path": str(path),
+        "kind": "video" if path.suffix.lower() in VIDEO_EXTENSIONS else "audio",
+        "duration": None,
+        "duration_label": None,
+        "thumb_url": None,
+        "error": None,
+    }
+    if not path.is_file():
+        out["error"] = "Archivo no encontrado"
+        return out
+    try:
+        key = _preview_cache_key(path)
+    except OSError as exc:
+        out["error"] = str(exc)
+        return out
+
+    meta = _load_preview_meta(key)
+    duration = meta.get("duration")
+    if duration is None:
+        duration = probe_duration_seconds(path)
+        if duration is not None:
+            meta["duration"] = round(float(duration), 2)
+            _save_preview_meta(key, meta)
+    if duration is not None:
+        out["duration"] = float(duration)
+        sec = int(round(float(duration)))
+        h, rem = divmod(sec, 3600)
+        m, s = divmod(rem, 60)
+        out["duration_label"] = f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+    if out["kind"] == "video":
+        thumb = THUMBS_DIR / f"{key}.jpg"
+        if not thumb.is_file():
+            seek = 1.0
+            if duration and duration > 6:
+                seek = min(duration * 0.12, 30.0)
+            elif duration and duration < 2:
+                seek = 0.0
+            if not extract_video_thumbnail(path, thumb, seek):
+                out["error"] = out["error"] or "No se pudo generar la miniatura"
+        if thumb.is_file():
+            # cache-bust por mtime del jpg
+            out["thumb_url"] = file_url(thumb) + f"?t={int(thumb.stat().st_mtime)}"
+    return out
+
+
+def apply_speaker_map(segments: list, mapping: dict) -> list:
+    """Sustituye speaker según mapping {viejo: nuevo}. Vacío/igual se ignora."""
+    if not mapping:
+        return [dict(s) for s in segments]
+    clean = {str(k): str(v).strip() for k, v in mapping.items() if str(v).strip()}
+    out = []
+    for seg in segments:
+        s = dict(seg)
+        spk = s.get("speaker")
+        if spk is not None and str(spk) in clean:
+            s["speaker"] = clean[str(spk)]
+        out.append(s)
+    return out
+
+
+def _parse_clock(text: str) -> float:
+    parts = [float(x) for x in text.split(":")]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return float(parts[0]) if parts else 0.0
+
+
+def parse_transcript_file(path) -> dict:
+    """
+    Lee un .txt / .json / .srt generado por la app.
+    Devuelve {segments, groups, speakers, format, output_path}.
+    """
+    import re
+
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"No se encontró la transcripción: {path}")
+    fmt = format_of_path(path)
+    text = path.read_text(encoding="utf-8")
+    segments = []
+
+    if fmt == "json":
+        data = json.loads(text)
+        if not isinstance(data, list):
+            raise ValueError("JSON de transcripción inválido.")
+        for item in data:
+            segments.append({
+                "speaker": item.get("speaker"),
+                "start": float(item.get("start") or 0),
+                "end": float(item.get("end") or item.get("start") or 0),
+                "text": (item.get("text") or "").strip(),
+            })
+    elif fmt == "srt":
+        blocks = re.split(r"\n\s*\n", text.strip())
+        for block in blocks:
+            lines = [ln for ln in block.splitlines() if ln.strip()]
+            if len(lines) < 2:
+                continue
+            # Puede haber número de índice en la 1.ª línea
+            if "-->" in lines[0]:
+                timing, body = lines[0], lines[1:]
+            elif len(lines) >= 3 and "-->" in lines[1]:
+                timing, body = lines[1], lines[2:]
+            else:
+                continue
+            m = re.match(
+                r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})",
+                timing.strip(),
+            )
+            if not m:
+                continue
+            start = _parse_clock(m.group(1).replace(",", "."))
+            end = _parse_clock(m.group(2).replace(",", "."))
+            body_txt = " ".join(body).strip()
+            spk = None
+            sm = re.match(r"^\[([^\]]+)\]\s*(.*)$", body_txt)
+            if sm:
+                spk, body_txt = sm.group(1), sm.group(2)
+            segments.append({"speaker": spk, "start": start, "end": end, "text": body_txt})
+    else:  # txt
+        for m in re.finditer(
+            r"\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*([^:\n]+?):\s*(.+?)(?=\n\s*\n|\Z)",
+            text, re.DOTALL,
+        ):
+            start = _parse_clock(m.group(1))
+            spk = m.group(2).strip()
+            body = re.sub(r"\s+", " ", m.group(3)).strip()
+            segments.append({
+                "speaker": None if spk.upper() in ("HABLANTE", "DESCONOCIDO") else spk,
+                "start": start,
+                "end": start,
+                "text": body,
+            })
+
+    groups = group_segments(segments)
+    speakers = sorted({s.get("speaker") for s in segments if s.get("speaker")})
+    return {
+        "segments": segments,
+        "groups": groups,
+        "speakers": speakers,
+        "format": fmt,
+        "output_path": str(path),
+    }
+
+
+def save_transcript(path, segments: list, fmt: str = None) -> str:
+    """Reescribe el archivo de salida con los segmentos (p. ej. tras renombrar)."""
+    path = Path(path)
+    fmt = fmt or format_of_path(path)
+    content = format_output(segments, fmt)
+    path.write_text(content, encoding="utf-8")
+    return str(path)
+
+
+def load_result_for_media(media_path, config: dict) -> dict:
+    """
+    Empaqueta media + transcripción para el visor de la app.
+    Lanza FileNotFoundError / ValueError si no hay transcripción usable.
+    """
+    media_path = Path(media_path)
+    if not media_path.is_file():
+        raise FileNotFoundError(f"No se encontró el archivo: {media_path}")
+    tpath = find_transcript_path(media_path, config)
+    if not tpath:
+        raise FileNotFoundError("Este archivo aún no tiene transcripción.")
+    data = parse_transcript_file(tpath)
+    kind = "video" if media_path.suffix.lower() in VIDEO_EXTENSIONS else "audio"
+    return {
+        "ok": True,
+        "path": str(media_path),
+        "name": media_path.name,
+        "kind": kind,
+        "media_url": file_url(media_path),
+        "output_path": data["output_path"],
+        "format": data["format"],
+        "segments": data["segments"],
+        "groups": data["groups"],
+        "speakers": data["speakers"],
+        "elapsed": None,
+        "from_library": True,
+    }
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Trabajo completo: archivo → texto
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1674,4 +1967,9 @@ def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=pri
         "elapsed": elapsed,
         "audio_seconds": audio_s,
         "estimate": plan,
+        "format": config.get("format") or "txt",
+        "media_url": file_url(input_path),
+        "kind": "video" if input_path.suffix.lower() in VIDEO_EXTENSIONS else "audio",
+        "path": str(input_path),
+        "name": input_path.name,
     }

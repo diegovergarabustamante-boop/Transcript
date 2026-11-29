@@ -123,6 +123,26 @@ class Api:
             return {"folder": folder, "items": [], "error": "La carpeta no existe o no es accesible."}
         return {"folder": str(p), "items": engine.list_media(p, self._config), "error": None}
 
+    def get_media_previews(self, paths: list):
+        """
+        Genera (o lee de caché) duración + miniatura de cada archivo.
+        Empuja `onMediaPreview` por ítem para no bloquear la UI.
+        """
+        paths = [p for p in (paths or []) if p]
+        if not paths:
+            return {"ok": True, "count": 0}
+        threading.Thread(target=self._previews_worker, args=(list(paths),), daemon=True).start()
+        return {"ok": True, "count": len(paths)}
+
+    def _previews_worker(self, paths: list):
+        for p in paths:
+            try:
+                info = engine.media_preview(p)
+            except Exception as exc:  # noqa: BLE001
+                info = {"path": p, "error": f"{type(exc).__name__}: {exc}",
+                        "duration": None, "duration_label": None, "thumb_url": None}
+            self._push("onMediaPreview", info)
+
     def pick_folder(self, kind: str):
         """Abre el selector de carpetas. kind = 'input' (videos) o 'output' (transcripciones)."""
         key = "input_folder" if kind == "input" else "output_folder"
@@ -206,6 +226,44 @@ class Api:
     def open_url(self, url: str):
         if isinstance(url, str) and url.startswith(ALLOWED_URL_PREFIXES):
             webbrowser.open(url)
+
+    def load_result(self, media_path: str):
+        """Carga media + transcripción existente para el visor."""
+        try:
+            return engine.load_result_for_media(media_path, dict(self._config))
+        except FileNotFoundError as exc:
+            return {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:800]}
+
+    def rename_speakers(self, output_path: str, mapping: dict, segments: list = None,
+                        fmt: str = None):
+        """
+        Aplica nombres a los hablantes y reescribe el archivo de salida.
+        `mapping` = {"SPEAKER_00": "Ana", ...}. Si no pasas segments, se leen del archivo.
+        """
+        try:
+            path = Path(output_path)
+            if not path.is_file():
+                return {"ok": False, "error": "No se encontró el archivo de transcripción."}
+            if segments is None:
+                parsed = engine.parse_transcript_file(path)
+                segments = parsed["segments"]
+                fmt = fmt or parsed["format"]
+            new_segs = engine.apply_speaker_map(segments, mapping or {})
+            engine.save_transcript(path, new_segs, fmt or engine.format_of_path(path))
+            groups = engine.group_segments(new_segs)
+            speakers = sorted({s.get("speaker") for s in new_segs if s.get("speaker")})
+            return {
+                "ok": True,
+                "output_path": str(path),
+                "segments": new_segs,
+                "groups": groups,
+                "speakers": speakers,
+                "format": fmt or engine.format_of_path(path),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:800]}
 
     # ── Ajustes y token ────────────────────────────────────────────────────
     def save_settings(self, s: dict):
@@ -342,7 +400,11 @@ class Api:
                     "ok": True,
                     "path": info["path"],
                     "name": info["name"],
+                    "kind": job.get("kind") or info.get("kind"),
+                    "media_url": job.get("media_url") or engine.file_url(info["path"]),
                     "output_path": job["output_path"],
+                    "format": job.get("format") or self._config.get("format") or "txt",
+                    "segments": job.get("segments") or [],
                     "groups": job["groups"],
                     "speakers": job["speakers"],
                     "elapsed": job.get("elapsed") or reporter.snapshot()["elapsed"],
