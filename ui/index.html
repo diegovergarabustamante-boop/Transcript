@@ -50,8 +50,13 @@
 
   <div id="banners"></div>
 
+  <nav class="tabs pywebview-no-drag" id="mainTabs">
+    <button type="button" class="tab active" id="tabTranscribe" data-tip="Elige archivos, ajusta el modelo y lanza la transcripción.">Transcribir</button>
+    <button type="button" class="tab" id="tabHistory" data-tip="Consulta tus transcripciones ya hechas, reproduce el video y renombra hablantes.">Mis transcripciones</button>
+  </nav>
+
   <main>
-    <!-- ═══════════════ INICIO ═══════════════ -->
+    <!-- ═══════════════ TAB 1: TRANSCRIBIR ═══════════════ -->
     <section class="view active" id="viewHome">
       <div class="home" id="homeGrid">
         <div class="left">
@@ -84,7 +89,7 @@
           <!-- Biblioteca: archivos de la carpeta de entrada -->
           <div class="card library">
             <div class="lib-head">
-              <div class="lib-title">Archivos de la carpeta <button type="button" class="tip" data-tip="Marca uno o varios archivos (clic). Shift+clic deja solo ese. Los que ya tienen transcripción muestran Ver: abre el video y el texto. Doble clic abre el visor si ya está transcrito, o inicia la transcripción si no.">?</button> <span class="count" id="libCount"></span></div>
+              <div class="lib-title">Archivos de la carpeta <button type="button" class="tip" data-tip="Marca uno o varios archivos (clic). Shift+clic deja solo ese. Los ya transcritos muestran ✓ — ábrelos en la pestaña Mis transcripciones. Doble clic inicia la transcripción.">?</button> <span class="count" id="libCount"></span></div>
               <input class="search" id="libSearch" type="search" placeholder="Buscar…" autocomplete="off" data-tip="Filtra la lista por nombre de archivo.">
               <button class="btn sm ghost" id="btnSelAll" data-tip="Selecciona todos los archivos visibles (según el filtro de búsqueda).">Todos</button>
               <button class="btn sm ghost" id="btnSelNone" data-tip="Quita la selección de todos los archivos.">Ninguno</button>
@@ -188,38 +193,57 @@
       </div>
     </section>
 
-    <!-- ═══════════════ RESULTADO / VISOR ═══════════════ -->
-    <section class="view" id="viewResult">
-      <div class="result viewer">
-        <div class="card res-head">
-          <div class="res-ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
-          <div class="res-title">
-            <h2 id="resTitle">Transcripción</h2>
-            <p id="resPath"></p>
+    <!-- ═══════════════ TAB 2: MIS TRANSCRIPCIONES + VISOR ═══════════════ -->
+    <section class="view" id="viewHistory">
+      <div class="history-layout">
+        <div class="card history-side">
+          <div class="lib-head">
+            <div class="lib-title">Hechas <button type="button" class="tip" data-tip="Solo aparecen archivos de tu carpeta de entrada que ya tienen transcripción. Haz clic para abrir el video y el texto a la derecha.">?</button> <span class="count" id="histCount"></span></div>
+            <input class="search" id="histSearch" type="search" placeholder="Buscar…" autocomplete="off">
+            <button class="btn sm ghost" id="btnHistRefresh" data-tip="Actualiza la lista de transcripciones terminadas.">⟳</button>
           </div>
-          <div class="res-actions">
-            <button class="btn sm" id="btnOpen" data-tip="Abre el archivo de transcripción con el programa predeterminado de Windows.">Abrir archivo</button>
-            <button class="btn sm" id="btnReveal" data-tip="Muestra el archivo en el Explorador, ya seleccionado.">Mostrar en carpeta</button>
-            <button class="btn sm" id="btnCopy" data-tip="Copia todo el texto de la transcripción al portapapeles.">Copiar texto</button>
-            <button class="btn sm primary" id="btnSaveNames" style="display:none;font-size:12.5px;padding:7px 14px" data-tip="Escribe en el archivo los nombres que pusiste a cada SPEAKER_XX.">Guardar nombres</button>
-            <button class="btn sm primary" id="btnNew" style="font-size:12.5px;padding:7px 14px">Volver</button>
-          </div>
+          <div class="lib-list" id="histList"></div>
         </div>
 
-        <div class="viewer-grid">
-          <div class="card media-pane">
-            <video id="mediaPlayer" controls playsinline preload="metadata"></video>
-            <div class="media-fallback" id="mediaFallback" hidden>No se pudo cargar el medio en el visor. Usa «Abrir archivo».</div>
+        <div class="history-viewer" id="historyViewer">
+          <div class="hist-empty" id="histEmpty">
+            <div class="hist-empty-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg></div>
+            <b>Elige una transcripción</b>
+            <span>Selecciona un archivo de la izquierda para ver el video y el texto. Si aún no hay ninguna, transcribe desde la pestaña Transcribir.</span>
+            <button class="btn sm primary" id="btnHistGoTranscribe">Ir a Transcribir</button>
           </div>
-          <div class="viewer-side">
-            <div class="spk-edit card" id="spkEdit">
-              <div class="spk-edit-head">
-                <span>Hablantes <button type="button" class="tip" data-tip="La IA etiqueta voces como SPEAKER_00, SPEAKER_01… Aquí les pones nombres reales. «Guardar nombres» actualiza el archivo de transcripción.">?</button></span>
-                <small>Cambia el nombre y pulsa Guardar nombres para actualizar el archivo</small>
+
+          <div class="result viewer" id="histResult" hidden>
+            <div class="card res-head">
+              <div class="res-ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+              <div class="res-title">
+                <h2 id="resTitle">Transcripción</h2>
+                <p id="resPath"></p>
               </div>
-              <div class="spk-edit-list" id="legend"></div>
+              <div class="res-actions">
+                <button class="btn sm" id="btnOpen" data-tip="Abre el archivo de transcripción con el programa predeterminado de Windows.">Abrir archivo</button>
+                <button class="btn sm" id="btnReveal" data-tip="Muestra el archivo en el Explorador, ya seleccionado.">Mostrar en carpeta</button>
+                <button class="btn sm" id="btnCopy" data-tip="Copia todo el texto de la transcripción al portapapeles.">Copiar texto</button>
+                <button class="btn sm primary" id="btnSaveNames" style="display:none;font-size:12.5px;padding:7px 14px" data-tip="Escribe en el archivo los nombres que pusiste a cada SPEAKER_XX.">Guardar nombres</button>
+              </div>
             </div>
-            <div class="card transcript" id="transcript"></div>
+
+            <div class="viewer-grid">
+              <div class="card media-pane">
+                <video id="mediaPlayer" controls playsinline preload="metadata"></video>
+                <div class="media-fallback" id="mediaFallback" hidden>No se pudo cargar el medio en el visor. Usa «Abrir archivo».</div>
+              </div>
+              <div class="viewer-side">
+                <div class="spk-edit card" id="spkEdit">
+                  <div class="spk-edit-head">
+                    <span>Hablantes <button type="button" class="tip" data-tip="La IA etiqueta voces como SPEAKER_00, SPEAKER_01… Aquí les pones nombres reales. «Guardar nombres» actualiza el archivo de transcripción.">?</button></span>
+                    <small>Cambia el nombre y pulsa Guardar nombres para actualizar el archivo</small>
+                  </div>
+                  <div class="spk-edit-list" id="legend"></div>
+                </div>
+                <div class="card transcript" id="transcript"></div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -236,7 +260,8 @@
           </div>
           <div class="res-actions">
             <button class="btn sm" id="btnBatchOpenOut">Abrir carpeta de salida</button>
-            <button class="btn sm primary" id="btnBatchNew" style="font-size:12.5px;padding:7px 14px">Volver al inicio</button>
+            <button class="btn sm" id="btnBatchGoHist">Ver en Mis transcripciones</button>
+            <button class="btn sm primary" id="btnBatchNew" style="font-size:12.5px;padding:7px 14px">Volver a Transcribir</button>
           </div>
         </div>
         <div class="card batch-list" id="batchList"></div>

@@ -48,6 +48,32 @@ const clock = (s) => {
 };
 function showView(id) {
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === id));
+  const tabs = $("#mainTabs");
+  if (!tabs) return;
+  const main = id === "viewHome" || id === "viewHistory";
+  tabs.hidden = !main;
+  if (id === "viewHome") {
+    $("#tabTranscribe")?.classList.add("active");
+    $("#tabHistory")?.classList.remove("active");
+  } else if (id === "viewHistory") {
+    $("#tabHistory")?.classList.add("active");
+    $("#tabTranscribe")?.classList.remove("active");
+  }
+}
+
+function setMainTab(name) {
+  if (state.running || state.setupRunning) {
+    toast("Espera a que termine la tarea actual");
+    return;
+  }
+  if (name === "history") {
+    showView("viewHistory");
+    loadHistory();
+  } else {
+    const p = $("#mediaPlayer");
+    try { p.pause(); } catch { /* ignore */ }
+    showView("viewHome");
+  }
 }
 function openUrl(url) { api.open_url(url); }
 document.addEventListener("click", (e) => {
@@ -295,6 +321,7 @@ async function loadLibrary() {
   state.file = selectedList()[0] || null;
   renderLibrary();
   renderSelection();
+  if ($("#viewHistory")?.classList.contains("active")) renderHistory();
   refreshEtaHint();
   requestPreviews(libItems.map((i) => i.path));
 }
@@ -304,39 +331,29 @@ function requestPreviews(paths) {
   api.get_media_previews(need);
 }
 function applyPreviewToRow(path, prev) {
-  const row = $$("#libList .item").find((r) => r.dataset.path === path);
-  if (!row) return;
-  const thumb = $(".thumb", row);
-  const dur = $(".dur", thumb);
-  const meta = $("small", row);
-  if (dur && prev.duration_label) dur.textContent = prev.duration_label;
-  if (prev.thumb_url) {
-    let img = $("img", thumb);
-    const svg = $("svg", thumb);
-    if (!img) {
-      img = document.createElement("img");
-      img.alt = "";
-      thumb.insertBefore(img, thumb.firstChild);
+  const rows = [
+    ...$$("#libList .item").filter((r) => r.dataset.path === path),
+    ...$$("#histList .item").filter((r) => r.dataset.path === path),
+  ];
+  rows.forEach((row) => {
+    const thumb = $(".thumb", row);
+    const dur = thumb && $(".dur", thumb);
+    const meta = $("small", row);
+    if (dur && prev.duration_label) dur.textContent = prev.duration_label;
+    fillThumb(thumb, prev.thumb_url);
+    if (meta) {
+      const it = libItems.find((x) => x.path === path);
+      if (it) {
+        const bits = [
+          it.kind === "video" ? "VIDEO" : "AUDIO",
+          prev.duration_label || null,
+          `${it.size_mb} MB`,
+          fmtDate(it.mtime),
+        ].filter(Boolean);
+        meta.textContent = bits.join(" · ");
+      }
     }
-    img.onerror = () => {
-      img.remove();
-      if (svg) svg.style.display = "";
-    };
-    img.src = prev.thumb_url;
-    if (svg) svg.style.display = "none";
-  }
-  if (meta) {
-    const it = libItems.find((x) => x.path === path);
-    if (it) {
-      const bits = [
-        it.kind === "video" ? "VIDEO" : "AUDIO",
-        prev.duration_label || null,
-        `${it.size_mb} MB`,
-        fmtDate(it.mtime),
-      ].filter(Boolean);
-      meta.textContent = bits.join(" · ");
-    }
-  }
+  });
 }
 function renderLibrary() {
   const list = $("#libList");
@@ -374,40 +391,87 @@ function renderLibrary() {
     row.innerHTML = `<div class="chk">${ICON_CHECK}</div>
       <div class="thumb">${it.kind === "video" ? ICON_VIDEO : ICON_AUDIO}<span class="dur"></span></div>
       <div class="nm"><b></b><small></small></div>
-      ${it.done ? '<span class="badge view" title="Ver video y transcripción">Ver</span>' : ""}`;
+      ${it.done ? '<span class="badge done" title="Ya transcrito — ábrelo en Mis transcripciones">✓</span>' : ""}`;
     $("b", row).textContent = it.name;
     $("small", row).textContent = bits.join(" · ");
     if (prev.duration_label) $(".dur", row).textContent = prev.duration_label;
-    if (prev.thumb_url) {
-      const thumb = $(".thumb", row);
-      const svg = $("svg", thumb);
-      const img = document.createElement("img");
-      img.alt = "";
-      img.onerror = () => { img.remove(); if (svg) svg.style.display = ""; };
-      img.src = prev.thumb_url;
-      thumb.insertBefore(img, thumb.firstChild);
-      if (svg) svg.style.display = "none";
-    }
+    fillThumb($(".thumb", row), prev.thumb_url);
     const info = { path: it.path, name: it.name, size_mb: it.size_mb, kind: it.kind };
-    const viewBtn = $(".badge.view", row);
-    if (viewBtn) {
-      viewBtn.onclick = (e) => {
+    const doneBadge = $(".badge.done", row);
+    if (doneBadge) {
+      doneBadge.onclick = (e) => {
         e.stopPropagation();
         openResultFromLibrary(it.path);
       };
     }
     row.onclick = (e) => {
-      if (e.target.closest(".badge.view")) return;
+      if (e.target.closest(".badge.done")) return;
       toggleSelect(info, { exclusive: e.shiftKey });
     };
-    row.ondblclick = () => {
-      if (it.done) openResultFromLibrary(it.path);
-      else { setSelection([info]); startJob(); }
-    };
+    row.ondblclick = () => { setSelection([info]); startJob(); };
     list.appendChild(row);
   });
-  // Pedir previews de lo visible (por si filtró la búsqueda)
   requestPreviews(items.map((i) => i.path));
+}
+
+function fillThumb(thumb, url) {
+  if (!thumb || !url) return;
+  const svg = $("svg", thumb);
+  let img = $("img", thumb);
+  if (!img) {
+    img = document.createElement("img");
+    img.alt = "";
+    thumb.insertBefore(img, thumb.firstChild);
+  }
+  img.onerror = () => { img.remove(); if (svg) svg.style.display = ""; };
+  img.src = url;
+  if (svg) svg.style.display = "none";
+}
+
+function renderHistory() {
+  const list = $("#histList");
+  if (!list) return;
+  const q = ($("#histSearch")?.value || "").trim().toLowerCase();
+  const items = libItems.filter((i) => i.done && (!q || i.name.toLowerCase().includes(q)));
+  $("#histCount").textContent = items.length ? String(items.length) : "";
+  list.innerHTML = "";
+  if (!items.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.innerHTML = q
+      ? `<b>Sin resultados</b>Ninguna transcripción coincide con la búsqueda.`
+      : `<b>Aún no hay transcripciones</b>Ve a la pestaña Transcribir, elige archivos y pulsa Iniciar.`;
+    list.appendChild(e);
+    return;
+  }
+  const activePath = state.result?.path;
+  items.forEach((it) => {
+    const prev = previewCache[it.path] || {};
+    const row = document.createElement("div");
+    row.className = "item" + (activePath === it.path ? " hist-active" : "");
+    row.dataset.path = it.path;
+    const bits = [
+      it.kind === "video" ? "VIDEO" : "AUDIO",
+      prev.duration_label || null,
+      `${it.size_mb} MB`,
+      fmtDate(it.mtime),
+    ].filter(Boolean);
+    row.innerHTML = `<div class="thumb">${it.kind === "video" ? ICON_VIDEO : ICON_AUDIO}<span class="dur"></span></div>
+      <div class="nm"><b></b><small></small></div>`;
+    $("b", row).textContent = it.name;
+    $("small", row).textContent = bits.join(" · ");
+    if (prev.duration_label) $(".dur", row).textContent = prev.duration_label;
+    fillThumb($(".thumb", row), prev.thumb_url);
+    row.onclick = () => openResultFromLibrary(it.path);
+    list.appendChild(row);
+  });
+  requestPreviews(items.map((i) => i.path));
+}
+
+async function loadHistory() {
+  // Reutiliza libItems; si está vacío, recarga la biblioteca
+  if (!libItems.length) await loadLibrary();
+  else renderHistory();
 }
 function markSelected() {
   $$("#libList .item").forEach((r) => r.classList.toggle("sel", state.selected.has(r.dataset.path)));
@@ -789,12 +853,12 @@ const bridge = {
     logLine(`✗ ${info.name}: ${String(info.error).split("\n")[0]}`, "err");
   },
   onDone(res) {
-    // Compat: un solo archivo vía API antigua (no debería llegar con start_batch)
     state.running = false;
     setRing(100, false);
-    renderResult(res);
-    showView("viewResult");
-    loadLibrary();
+    loadLibrary().then(() => {
+      showView("viewHistory");
+      renderResult(res);
+    });
   },
   onBatchDone(res) {
     state.running = false;
@@ -803,8 +867,8 @@ const bridge = {
     const ok = (res.results || []).filter((r) => r.ok);
     const fail = (res.results || []).filter((r) => !r.ok);
     if (res.total === 1 && ok.length === 1) {
+      showView("viewHistory");
       renderResult(ok[0]);
-      showView("viewResult");
       return;
     }
     renderBatchResult(res);
@@ -1005,6 +1069,13 @@ function renderTranscriptBody() {
   box.scrollTop = 0;
 }
 
+function showHistoryViewer(show) {
+  const empty = $("#histEmpty");
+  const pane = $("#histResult");
+  if (empty) empty.hidden = !!show;
+  if (pane) pane.hidden = !show;
+}
+
 function renderResult(res) {
   state.result = res;
   state.resultGroups = res.groups || [];
@@ -1019,13 +1090,15 @@ function renderResult(res) {
 
   const title = res.from_library
     ? (res.name || "Transcripción")
-    : (res.elapsed != null ? `Completada en ${clock(res.elapsed)}` : "Transcripción");
+    : (res.elapsed != null ? `Completada en ${clock(res.elapsed)}` : (res.name || "Transcripción"));
   $("#resTitle").textContent = title;
   $("#resPath").textContent = res.output_path || "";
 
+  showHistoryViewer(true);
   setMediaPlayer(res);
   renderSpeakerEditor(res.speakers || []);
   renderTranscriptBody();
+  renderHistory(); // marcar activo en la lista
 }
 
 async function openResultFromLibrary(mediaPath) {
@@ -1034,8 +1107,8 @@ async function openResultFromLibrary(mediaPath) {
     toast(res.error || "No se pudo abrir", 4000);
     return;
   }
+  showView("viewHistory");
   renderResult(res);
-  showView("viewResult");
 }
 
 async function saveSpeakerNames() {
@@ -1114,8 +1187,8 @@ function renderBatchResult(res) {
     const b = $("button", row);
     if (r.ok) {
       b.onclick = () => {
+        showView("viewHistory");
         renderResult(r);
-        showView("viewResult");
       };
     }
     box.appendChild(row);
@@ -1336,8 +1409,16 @@ function wireEvents() {
   $("#btnSelAll").onclick = selectAllVisible;
   $("#btnSelNone").onclick = selectNone;
   $("#libSearch").oninput = renderLibrary;
+  $("#histSearch") && ($("#histSearch").oninput = renderHistory);
+  $("#btnHistRefresh") && ($("#btnHistRefresh").onclick = async () => {
+    await loadLibrary(); renderHistory(); toast("Lista actualizada", 1200);
+  });
+  $("#btnHistGoTranscribe") && ($("#btnHistGoTranscribe").onclick = () => setMainTab("transcribe"));
+  $("#tabTranscribe") && ($("#tabTranscribe").onclick = () => setMainTab("transcribe"));
+  $("#tabHistory") && ($("#tabHistory").onclick = () => setMainTab("history"));
   $("#btnStart").onclick = startJob;
   $("#btnBatchNew").onclick = () => showView("viewHome");
+  $("#btnBatchGoHist") && ($("#btnBatchGoHist").onclick = () => setMainTab("history"));
   $("#btnBatchOpenOut").onclick = () => api.open_folder("output");
   $("#tokenCard").onclick = openTokenModal;
   $("#minSp").onchange = persist;
@@ -1361,11 +1442,6 @@ function wireEvents() {
   $("#btnReveal").onclick = () => api.reveal_path(state.result.output_path);
   $("#btnCopy").onclick = copyText;
   $("#btnSaveNames").onclick = saveSpeakerNames;
-  $("#btnNew").onclick = () => {
-    const p = $("#mediaPlayer");
-    try { p.pause(); } catch { /* ignore */ }
-    showView("viewHome");
-  };
 
   $("#btnSetupStart").onclick = startSetup;
   $("#btnSetupCancel").onclick = () => { api.cancel_setup(); $("#btnSetupCancel").disabled = true; setupLog("Cancelando…", "warn"); };
