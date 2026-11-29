@@ -14,6 +14,7 @@ import sys
 import json
 import subprocess
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
@@ -40,7 +41,7 @@ except ImportError:
     print("Falta pywebview. Instálalo con:  pip install pywebview")
     sys.exit(1)
 
-APP_VERSION = "0.1.0"
+APP_VERSION = engine.APP_VERSION
 UI_DIR = engine.APP_DIR / "ui"
 
 # Solo se abren enlaces https a estos dominios (el JS no puede abrir cualquier cosa)
@@ -48,6 +49,7 @@ ALLOWED_URL_PREFIXES = (
     "https://huggingface.co/",
     "https://www.python.org/",
     "https://ffmpeg.org/",
+    "https://github.com/",
 )
 
 MEDIA_EXTS = sorted(engine.AUDIO_EXTENSIONS | engine.VIDEO_EXTENSIONS)
@@ -63,6 +65,8 @@ class Api:
         self._window = None
         self._cancel = threading.Event()
         self._busy = False
+        self._updating = False
+        self._pending_update = None  # último resultado de check_for_update
         self._config = engine.load_config()
         self._native_frame = native_frame
 
@@ -104,6 +108,7 @@ class Api:
             "formats": [{"id": f, "desc": d} for f, d in engine.FORMATS],
             "gated_models": engine.GATED_MODELS,
             "media_exts": MEDIA_EXTS,
+            "releases_url": engine.GITHUB_RELEASES_PAGE,
         }
 
     def get_system_info(self):
@@ -319,6 +324,65 @@ class Api:
         subprocess.Popen([exe, str(Path(__file__).resolve())], cwd=str(Path(__file__).resolve().parent),
                          close_fds=True)
         self._window.destroy()
+
+    # ── Actualizaciones (GitHub Releases) ───────────────────────────────────
+    def check_updates(self, manual: bool = False):
+        """
+        Comprueba si hay una release más nueva. Si `manual`, empuja el resultado
+        a la UI aunque no haya novedades (para el botón «Verificar»).
+        """
+        if self._updating:
+            return {"ok": False, "error": "Hay una actualización en curso."}
+        threading.Thread(target=self._check_updates_worker, args=(bool(manual),), daemon=True).start()
+        return {"ok": True}
+
+    def _check_updates_worker(self, manual: bool):
+        info = engine.check_for_update(APP_VERSION)
+        self._pending_update = info if info.get("available") else None
+        self._push("onUpdateCheck", {**info, "manual": manual})
+
+    def install_update(self):
+        """Descarga el instalador de la última release y lo ejecuta en silencio."""
+        if self._busy or self._updating:
+            return {"ok": False, "error": "Hay una tarea en curso. Espera a que termine."}
+        info = self._pending_update or engine.check_for_update(APP_VERSION)
+        self._pending_update = info
+        if not info.get("available"):
+            return {"ok": False, "error": info.get("error") or "No hay actualizaciones disponibles."}
+        if not info.get("download_url"):
+            # Hay versión nueva pero sin .exe: abrir la página del release
+            url = info.get("html_url") or engine.GITHUB_RELEASES_PAGE
+            if isinstance(url, str) and url.startswith("https://github.com/"):
+                webbrowser.open(url)
+            return {"ok": False, "error": info.get("error") or "Abre la página de releases para descargar."}
+        self._cancel.clear()
+        self._updating = True
+        threading.Thread(target=self._update_worker, args=(info["download_url"],), daemon=True).start()
+        return {"ok": True, "latest": info.get("latest"), "size": info.get("size") or 0}
+
+    def cancel_update(self):
+        self._cancel.set()
+        return True
+
+    def _update_worker(self, url: str):
+        try:
+            def emit(info: dict):
+                self._push("onUpdateProgress", info)
+
+            engine.apply_update(url, emit=emit, cancel_event=self._cancel)
+            self._push("onUpdateReady", True)
+            # Dar un instante a la UI para mostrar el mensaje y cerrar
+            time.sleep(0.8)
+            try:
+                self._window.destroy()
+            except Exception:
+                os._exit(0)
+        except engine.CancelledError:
+            self._push("onUpdateCancelled", True)
+        except Exception as exc:  # noqa: BLE001
+            self._push("onUpdateError", f"{exc}"[:1500])
+        finally:
+            self._updating = False
 
     # ── Controles de ventana (barra de título propia) ───────────────────────
     def win_minimize(self):

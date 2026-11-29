@@ -29,9 +29,9 @@ $GetPip   = "https://bootstrap.pypa.io/get-pip.py"
 
 function Step($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
 
-# ── Versión (se lee de app.py) ───────────────────────────────────────────────
-$verLine = Select-String -Path (Join-Path $Root "app.py") -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
-if (-not $verLine) { throw "No se encontró APP_VERSION en app.py" }
+# ── Versión (se lee de engine.py — fuente única) ─────────────────────────────
+$verLine = Select-String -Path (Join-Path $Root "engine.py") -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
+if (-not $verLine) { throw "No se encontró APP_VERSION en engine.py" }
 $Version = $verLine.Matches[0].Groups[1].Value
 Write-Host "Versión: $Version"
 

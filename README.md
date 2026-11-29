@@ -26,7 +26,7 @@ Programa con menú interactivo que:
 
 ### Opción A — Instalador (recomendado para cualquier persona)
 
-1. Descarga **`dist\Transcriptor-Setup-0.1.0.exe`** (o la última versión publicada).
+1. Descarga el instalador desde la [última release en GitHub](https://github.com/diegovergarabustamante-boop/Transcript/releases) (`Transcriptor-Setup-…exe`).
 2. Haz doble clic. Se instala **sin permisos de administrador** en tu carpeta de usuario.
 3. Abre **Transcriptor** desde el acceso directo del escritorio o del menú Inicio.
 4. La primera vez verás **“Un último paso antes de empezar”**: pulsa **Instalar componentes**.
@@ -35,6 +35,16 @@ Programa con menú interactivo que:
 5. Cuando termine, pulsa **Reiniciar y empezar**.
 
 > Windows puede mostrar “editor desconocido” (SmartScreen) porque el instalador aún no está firmado. Pulsa **Más información → Ejecutar de todas formas**.
+
+### Actualizaciones automáticas
+
+La app consulta las [releases de GitHub](https://github.com/diegovergarabustamante-boop/Transcript/releases) al arrancar:
+
+- Si hay una versión nueva, aparece un **banner arriba**: *Nueva actualización disponible*.
+- En la barra de título tienes **Buscar actualizaciones** para comprobar cuando quieras.
+- **Actualizar ahora** descarga el instalador y lo aplica solo (sin que tengas que ir a la web). Tus componentes de IA (PyTorch, etc.) se conservan.
+
+Solo hace falta internet. La configuración y el token no se tocan.
 
 ### Opción B — Desde el código (desarrolladores)
 
@@ -193,6 +203,17 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1
 ```
 
 Genera `dist\Transcriptor-Setup-<versión>.exe` (~12 MB). El `.exe` es ligero: las dependencias de IA las descarga la propia app en el primer arranque.
+
+La versión sale de `APP_VERSION` en `engine.py`.
+
+### Publicar una release (para que la app se actualice sola)
+
+1. Sube el cambio de versión a `main`.
+2. Genera el instalador con `installer\build.ps1`.
+3. En GitHub → **Releases → Draft a new release**:
+   - Tag: `v0.2.0` (misma versión que `APP_VERSION`, con `v`).
+   - Adjunta el archivo `dist\Transcriptor-Setup-0.2.0.exe` (el nombre debe empezar por `Transcriptor-Setup-` y terminar en `.exe`).
+4. Publica la release. Las instalaciones anteriores verán el aviso y podrán actualizarse solas.
 
 ---
 

@@ -22,6 +22,8 @@ const state = {
   hasToken: false,
   speakerColors: {},
   resultGroups: [],
+  update: null,       // info de check_for_update
+  updating: false,
 };
 
 let api = null;
@@ -535,6 +537,49 @@ const bridge = {
     logLine("✗ " + msg.split("\n")[0], "err");
   },
   onFileDropped(info) { setFile(info); showView("viewHome"); },
+  onUpdateCheck(info) {
+    $("#btnCheckUpd").classList.remove("busy");
+    if (!state.update) $("#updBtnText").textContent = "Buscar actualizaciones";
+    if (info.available) {
+      showUpdateBanner(info);
+      if (info.manual) toast(`Hay una nueva versión: v${info.latest}`);
+      return;
+    }
+    if (info.manual) {
+      if (info.error) toast(info.error, 4500);
+      else toast(`Ya tienes la última versión (v${info.current || state.init.version})`);
+    }
+  },
+  onUpdateProgress(info) {
+    if (!state.updating) return;
+    const bar = $("#updBar");
+    bar.classList.toggle("idle", info.pct == null);
+    $("div", bar).style.width = (info.pct || 0) + "%";
+    $("#updProgText").textContent = info.detail || (info.pct != null ? Math.round(info.pct) + "%" : "…");
+  },
+  onUpdateReady() {
+    state.updating = false;
+    $("#updTitle").textContent = "Instalando actualización…";
+    $("#updSub").textContent = "La ventana se cerrará. Abre Transcriptor de nuevo cuando termine (unos segundos).";
+    $("#updProgText").textContent = "100%";
+    $("#updBar").classList.remove("idle");
+    $("div", $("#updBar")).style.width = "100%";
+    toast("Actualización lista — cerrando…", 4000);
+  },
+  onUpdateCancelled() {
+    state.updating = false;
+    $("#updateBanner").classList.remove("downloading");
+    $("#btnCheckUpd").classList.remove("busy");
+    if (state.update) showUpdateBanner(state.update);
+    toast("Actualización cancelada");
+  },
+  onUpdateError(msg) {
+    state.updating = false;
+    $("#updateBanner").classList.remove("downloading");
+    $("#btnCheckUpd").classList.remove("busy");
+    if (state.update) showUpdateBanner(state.update);
+    toast("Error al actualizar: " + String(msg).split("\n")[0], 6000);
+  },
 };
 window.__bridge = bridge;
 
@@ -603,6 +648,83 @@ async function copyText() {
     document.execCommand("copy"); ta.remove();
   }
   toast("Texto copiado ✓");
+}
+
+/* ─────────────────────────── actualizaciones ─────────────────────────── */
+function fmtMb(bytes) {
+  if (!bytes) return "";
+  return (bytes / 1_048_576) >= 10
+    ? `${Math.round(bytes / 1_048_576)} MB`
+    : `${(bytes / 1_048_576).toFixed(1)} MB`;
+}
+
+function showUpdateBanner(info) {
+  state.update = info;
+  const ban = $("#updateBanner");
+  ban.hidden = false;
+  ban.classList.remove("downloading");
+  $("#updTitle").textContent = `Nueva actualización disponible · v${info.latest}`;
+  const size = info.size ? ` · ${fmtMb(info.size)}` : "";
+  $("#updSub").textContent = `Tienes la v${info.current}. Se instalará sola, sin descargar nada a mano.${size}`;
+  $("#updProg").hidden = true;
+  $("#btnUpdateNow").style.display = "";
+  $("#btnUpdateNow").disabled = false;
+  $("#btnUpdateNow").textContent = info.download_url ? "Actualizar ahora" : "Ver en GitHub";
+  $("#btnUpdateLater").style.display = "";
+  const chip = $("#btnCheckUpd");
+  chip.classList.add("has-update");
+  $("#updBtnText").textContent = `v${info.latest} disponible`;
+}
+
+function hideUpdateBanner() {
+  $("#updateBanner").hidden = true;
+  $("#btnCheckUpd").classList.remove("has-update");
+  $("#updBtnText").textContent = "Buscar actualizaciones";
+}
+
+async function checkUpdates(manual) {
+  const chip = $("#btnCheckUpd");
+  chip.classList.add("busy");
+  if (manual) $("#updBtnText").textContent = "Comprobando…";
+  try {
+    await api.check_updates(!!manual);
+  } catch (e) {
+    chip.classList.remove("busy");
+    if (manual) toast("No se pudo comprobar: " + e, 4000);
+  }
+}
+
+async function startUpdate() {
+  if (state.updating || state.running) {
+    toast("Espera a que termine la tarea actual");
+    return;
+  }
+  const info = state.update;
+  if (!info) return;
+  if (!info.download_url) {
+    openUrl(info.html_url || state.init.releases_url);
+    return;
+  }
+  const r = await api.install_update();
+  if (!r.ok) {
+    toast(r.error || "No se pudo iniciar la actualización", 4500);
+    return;
+  }
+  state.updating = true;
+  const ban = $("#updateBanner");
+  ban.hidden = false;
+  ban.classList.add("downloading");
+  $("#updTitle").textContent = `Descargando v${r.latest || info.latest}…`;
+  $("#updSub").textContent = "No cierres la aplicación. Al terminar se instalará sola y se reiniciará.";
+  $("#updProg").hidden = false;
+  $("#updBar").classList.add("idle");
+  $("div", $("#updBar")).style.width = "0%";
+  $("#updProgText").textContent = "Preparando…";
+  $("#btnUpdateNow").disabled = true;
+  $("#btnUpdateNow").textContent = "Descargando…";
+  $("#btnUpdateLater").style.display = "none";
+  $("#btnCheckUpd").classList.add("busy");
+  $("#updBtnText").textContent = "Actualizando…";
 }
 
 /* ─────────────────────────── sistema / avisos ─────────────────────────── */
@@ -698,6 +820,10 @@ function wireEvents() {
   $("#btnSetupCancel").onclick = () => { api.cancel_setup(); $("#btnSetupCancel").disabled = true; setupLog("Cancelando…", "warn"); };
   $("#btnSetupFinish").onclick = () => api.restart_app();
 
+  $("#btnCheckUpd").onclick = (e) => { e.stopPropagation(); checkUpdates(true); };
+  $("#btnUpdateNow").onclick = startUpdate;
+  $("#btnUpdateLater").onclick = hideUpdateBanner;
+
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeTokenModal(); });
 }
 
@@ -717,9 +843,12 @@ async function boot() {
   if (!state.init.runtime || !state.init.runtime.ready) {
     // Faltan los componentes pesados (primer uso tras instalar): pantalla de instalación
     openSetup();
+    // Aun así miramos si hay una app más nueva (el setup puede venir de un .exe viejo)
+    setTimeout(() => checkUpdates(false), 1500);
     return;
   }
   loadSystem();
+  setTimeout(() => checkUpdates(false), 1200);
   if (!state.cfg.has_token) setTimeout(() => toast("Tip: configura el token para separar hablantes", 3500), 800);
 }
 
@@ -738,13 +867,14 @@ function installMock() {
     pick_folder: async () => ({ ...cfg }), open_folder: async () => true,
     set_output_next_to_source: async () => { cfg.output_folder = ""; return { ...cfg }; },
     get_init: async () => ({
-      version: "0.1.0-mock", frameless: true, config: { ...cfg }, installed: true, gpu_name: "NVIDIA GeForce RTX 4060",
+      version: "0.2.0-mock", frameless: true, config: { ...cfg }, installed: true, gpu_name: "NVIDIA GeForce RTX 4060",
       runtime: location.search.includes("setup") ? { ready: false, torch: false, whisperx: false, ffmpeg: false } : { ready: true, torch: true, whisperx: true, ffmpeg: true },
       models: [["tiny", "Muy rápido  | Precisión básica    | ~1 GB RAM"], ["base", "Rápido      | Precisión buena     | ~1 GB RAM"], ["small", "Moderado    | Precisión muy buena | ~2 GB RAM  ← recomendado"], ["medium", "Lento       | Precisión excelente | ~5 GB RAM"], ["large-v2", "Muy lento   | Precisión máxima    | ~10 GB RAM"], ["large-v3", "Muy lento   | Precisión máxima+   | ~10 GB RAM"]].map(([id, desc]) => ({ id, desc })),
       languages: [["auto", "Detectar"], ["es", "Español"], ["en", "Inglés"], ["pt", "Portugués"], ["fr", "Francés"]].map(([id, name]) => ({ id, name })),
       formats: [{ id: "txt", desc: "TXT" }, { id: "json", desc: "JSON" }, { id: "srt", desc: "SRT" }],
       gated_models: ["pyannote/speaker-diarization-community-1", "pyannote/speaker-diarization-3.1", "pyannote/segmentation-3.0"],
       media_exts: [".mp3", ".wav", ".flac", ".m4a", ".mp4", ".mkv", ".mov", ".webm"],
+      releases_url: "https://github.com/diegovergarabustamante-boop/Transcript/releases",
     }),
     get_system_info: async () => ({ ffmpeg: true, whisperx: true, gpu_name: "NVIDIA GeForce RTX 4060", cuda: false, cuda_fix_cmd: "pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128" }),
     pick_file: async () => ({ path: "D:/videos/reunion-prowl.mp4", name: "reunion-prowl.mp4", size_mb: 412.7, kind: "video" }),
@@ -752,6 +882,28 @@ function installMock() {
     verify_token: async () => { await sleep(700); return { valid: true, user: "Diego1329", models: { "pyannote/speaker-diarization-community-1": true, "pyannote/speaker-diarization-3.1": true, "pyannote/segmentation-3.0": false } }; },
     open_url: () => {}, open_path: () => {}, reveal_path: () => {}, cancel: () => {},
     cancel_setup: () => {}, restart_app: () => { location.search = ""; },
+    check_updates: async (manual) => {
+      await sleep(600);
+      const force = location.search.includes("update") || manual;
+      window.__bridge.onUpdateCheck(force ? {
+        available: true, current: "0.2.0-mock", latest: "0.3.0", notes: "Mejoras",
+        download_url: "https://example.com/Transcriptor-Setup-0.3.0.exe",
+        asset_name: "Transcriptor-Setup-0.3.0.exe", html_url: "#", size: 13_000_000,
+        error: null, manual: !!manual,
+      } : { available: false, current: "0.2.0-mock", latest: "0.2.0-mock", error: null, manual: !!manual });
+      return { ok: true };
+    },
+    install_update: async () => {
+      (async () => {
+        for (let p = 0; p <= 100; p += 5) {
+          window.__bridge.onUpdateProgress({ pct: p, detail: `${(p * 0.13).toFixed(0)} de 13 MB`, downloaded: p, total: 100 });
+          await sleep(80);
+        }
+        window.__bridge.onUpdateReady(true);
+      })();
+      return { ok: true, latest: "0.3.0", size: 13_000_000 };
+    },
+    cancel_update: () => {},
     install_runtime: async () => {
       (async () => {
         const B = window.__bridge, tot = 5;

@@ -25,6 +25,18 @@ from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 
+# Versión de la app (única fuente de verdad; el instalador la lee de aquí)
+APP_VERSION = "0.2.0"
+
+# Releases en GitHub: la app consulta la última y se actualiza sola
+GITHUB_OWNER = "diegovergarabustamante-boop"
+GITHUB_REPO = "Transcript"
+GITHUB_RELEASES_API = (
+    f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
+)
+GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
+SETUP_ASSET_PREFIX = "Transcriptor-Setup-"
+
 # Instalación con el instalador (.exe):  <raíz>\python\python.exe  y  <raíz>\app\engine.py
 INSTALL_ROOT = APP_DIR.parent
 IS_INSTALLED = (INSTALL_ROOT / "python" / "python.exe").exists()
@@ -679,6 +691,221 @@ def install_runtime(emit, cancel_event=None) -> dict:
     say(4, "Todo listo. Aceleración por GPU: " + ("activada ✓" if cuda else "no disponible (se usará CPU)."),
         pct=100.0)
     return {"cuda": cuda}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Actualizaciones (GitHub Releases)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def parse_version(v) -> tuple:
+    """'0.2.0' / 'v0.2.0' → (0, 2, 0). Partes no numéricas cuentan como 0."""
+    s = str(v or "").strip().lstrip("vV")
+    parts = []
+    for chunk in s.split("."):
+        digits = "".join(c for c in chunk if c.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def _pick_setup_asset(assets: list):
+    """Elige el .exe del instalador en los assets del release."""
+    cands = []
+    for a in assets or []:
+        name = (a.get("name") or "")
+        url = a.get("browser_download_url") or ""
+        if not name.lower().endswith(".exe") or not url:
+            continue
+        if "setup" in name.lower() or name.startswith(SETUP_ASSET_PREFIX):
+            cands.append(a)
+    if not cands:
+        cands = [a for a in (assets or [])
+                 if (a.get("name") or "").lower().endswith(".exe") and a.get("browser_download_url")]
+    if not cands:
+        return None
+    for a in cands:
+        if (a.get("name") or "").startswith(SETUP_ASSET_PREFIX):
+            return a
+    return cands[0]
+
+
+def check_for_update(current: str = None) -> dict:
+    """
+    Consulta la última release en GitHub.
+    Devuelve:
+      {available, current, latest, notes, download_url, asset_name, html_url, size, error}
+    """
+    import urllib.request
+    import urllib.error
+
+    current = current or APP_VERSION
+    out = {
+        "available": False,
+        "current": current,
+        "latest": current,
+        "notes": "",
+        "download_url": None,
+        "asset_name": None,
+        "html_url": GITHUB_RELEASES_PAGE,
+        "size": 0,
+        "error": None,
+    }
+    req = urllib.request.Request(
+        GITHUB_RELEASES_API,
+        headers={
+            "User-Agent": f"Transcriptor/{current}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            out["error"] = "Aún no hay releases publicadas en GitHub."
+        else:
+            out["error"] = f"GitHub respondió {exc.code}. Inténtalo más tarde."
+        return out
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"Sin conexión o GitHub no responde ({type(exc).__name__})."
+        return out
+
+    tag = (data.get("tag_name") or data.get("name") or "").strip()
+    latest = tag.lstrip("vV") or current
+    out["latest"] = latest
+    out["notes"] = (data.get("body") or "").strip()[:4000]
+    out["html_url"] = data.get("html_url") or GITHUB_RELEASES_PAGE
+
+    if parse_version(latest) <= parse_version(current):
+        return out
+
+    asset = _pick_setup_asset(data.get("assets") or [])
+    if not asset:
+        out["error"] = (
+            f"Hay una versión nueva ({latest}), pero el release no incluye el instalador .exe. "
+            f"Descárgalo en {out['html_url']}"
+        )
+        out["available"] = True  # hay versión nueva, aunque sin asset automático
+        return out
+
+    out["available"] = True
+    out["download_url"] = asset.get("browser_download_url")
+    out["asset_name"] = asset.get("name")
+    out["size"] = int(asset.get("size") or 0)
+    return out
+
+
+def download_update(url: str, dest: Path, emit=None, cancel_event=None) -> Path:
+    """
+    Descarga el instalador a `dest`. `emit` recibe
+      {pct (None|0-100), detail, downloaded, total}.
+    """
+    import urllib.request
+
+    def _emit(info):
+        if emit:
+            try:
+                emit(info)
+            except Exception:
+                pass
+
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": f"Transcriptor/{APP_VERSION}", "Accept": "application/octet-stream"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(partial, "wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done, last_emit = 0, 0.0
+            _emit({"pct": 0.0 if total else None, "detail": "Descargando actualizador…",
+                   "downloaded": 0, "total": total})
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError()
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                now = time.time()
+                if now - last_emit >= 0.4 or (total and done >= total):
+                    last_emit = now
+                    pct = (done / total * 100) if total else None
+                    mb = done / 1_048_576
+                    detail = (f"{mb:.0f} de {total / 1_048_576:.0f} MB" if total
+                              else f"{mb:.0f} MB")
+                    _emit({"pct": pct, "detail": detail, "downloaded": done, "total": total})
+        if dest.exists():
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+        partial.replace(dest)
+        _emit({"pct": 100.0, "detail": "Descarga completa", "downloaded": dest.stat().st_size,
+               "total": dest.stat().st_size})
+        return dest
+    except BaseException:
+        try:
+            if partial.exists():
+                partial.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def launch_updater(setup_path: Path, install_dir: Path = None) -> None:
+    """
+    Lanza el instalador. En una instalación real lo hace en silencio sobre la
+    misma carpeta; en desarrollo abre el asistente normal. El llamador debe
+    cerrar la app justo después.
+    """
+    setup_path = Path(setup_path)
+    if not setup_path.is_file():
+        raise RuntimeError(f"No se encontró el actualizador: {setup_path}")
+    if IS_INSTALLED:
+        dest = Path(install_dir or INSTALL_ROOT)
+        # /SILENT = progreso mínimo; /CLOSEAPPLICATIONS cierra esta app si hace falta;
+        # /DIR fija la misma carpeta; /NORESTART evita reinicios de Windows.
+        args = [
+            str(setup_path),
+            "/SILENT",
+            "/CLOSEAPPLICATIONS",
+            "/NORESTART",
+            f"/DIR={dest}",
+            "/TASKS=",
+        ]
+    else:
+        args = [str(setup_path)]
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(args, cwd=str(setup_path.parent), close_fds=True, **kwargs)
+
+
+def apply_update(download_url: str, emit=None, cancel_event=None) -> dict:
+    """
+    Descarga el instalador a una carpeta temporal y lo lanza.
+    Devuelve {"setup_path": str}. El llamador debe cerrar la ventana.
+    """
+    import tempfile
+
+    if not download_url:
+        raise RuntimeError("No hay URL de descarga para la actualización.")
+    name = download_url.rstrip("/").split("/")[-1] or "Transcriptor-Setup.exe"
+    if not name.lower().endswith(".exe"):
+        name = SETUP_ASSET_PREFIX + APP_VERSION + ".exe"
+    tmp_dir = Path(tempfile.gettempdir()) / "TranscriptorUpdate"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    dest = tmp_dir / name
+    download_update(download_url, dest, emit=emit, cancel_event=cancel_event)
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError()
+    launch_updater(dest, INSTALL_ROOT if IS_INSTALLED else None)
+    return {"setup_path": str(dest)}
 
 
 # ─────────────────────────────────────────────────────────────────────────────

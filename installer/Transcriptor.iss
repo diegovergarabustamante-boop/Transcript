@@ -33,6 +33,11 @@ UninstallDisplayName={#AppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+; Actualizaciones: reutilizar carpeta anterior y cerrar la app si está abierta
+UsePreviousAppDir=yes
+DisableDirPage=auto
+CloseApplications=yes
+RestartApplications=yes
 ; El primer arranque descarga varios GB (PyTorch, modelos): avisar si hay poco espacio
 ExtraDiskSpaceRequired=6000000000
 MinVersion=10.0
@@ -47,7 +52,11 @@ spanish.WelcomeLabel2=Este asistente instalará [name/ver] en tu equipo.%n%nTran
 Name: "desktopicon"; Description: "Crear un acceso directo en el &Escritorio"; GroupDescription: "Accesos directos:"
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+; Código de la app: siempre se actualiza
+Source: "{#StageDir}\app\*"; DestDir: "{app}\app"; Flags: recursesubdirs createallsubdirs ignoreversion
+; Python embebido: en una actualización no se pisa lo ya instalado (PyTorch, whisperx…)
+; En la primera instalación (carpeta vacía) se copia todo con normalidad
+Source: "{#StageDir}\python\*"; DestDir: "{app}\python"; Flags: recursesubdirs createallsubdirs onlyifdoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\python\pythonw.exe"; Parameters: """{app}\app\app.py"""; WorkingDir: "{app}\app"; IconFilename: "{app}\app\assets\icon.ico"
