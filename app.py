@@ -15,8 +15,12 @@ import json
 import subprocess
 import threading
 import time
+import uuid
+import mimetypes
 import webbrowser
 from pathlib import Path
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import unquote, urlparse
 
 import engine
 
@@ -55,13 +59,166 @@ ALLOWED_URL_PREFIXES = (
 MEDIA_EXTS = sorted(engine.AUDIO_EXTENSIONS | engine.VIDEO_EXTENSIONS)
 
 
+# ── Servidor local (UI + medios) ─────────────────────────────────────────────
+# WebView2 bloquea <video src="file://…">; servimos por http://127.0.0.1
+
+class LocalServer:
+    """Sirve la carpeta ui/ y archivos de media registrados (con Range para el seek)."""
+
+    def __init__(self, ui_dir: Path):
+        self.ui_dir = Path(ui_dir).resolve()
+        self._media = {}  # id -> Path
+        self._lock = threading.Lock()
+        self.base_url = None
+        self._httpd = None
+
+    def start(self) -> str:
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # silencio
+                return
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                path = unquote(parsed.path or "/")
+                if path.startswith("/media/"):
+                    self._serve_media(path[len("/media/"):].split("?", 1)[0], head=False)
+                    return
+                self._serve_ui(path, head=False)
+
+            def do_HEAD(self):
+                parsed = urlparse(self.path)
+                path = unquote(parsed.path or "/")
+                if path.startswith("/media/"):
+                    self._serve_media(path[len("/media/"):].split("?", 1)[0], head=True)
+                    return
+                self._serve_ui(path, head=True)
+
+            def _serve_ui(self, path: str, head: bool = False):
+                rel = path.lstrip("/") or "index.html"
+                if ".." in rel.replace("\\", "/").split("/"):
+                    self.send_error(403)
+                    return
+                target = (server.ui_dir / rel).resolve()
+                try:
+                    target.relative_to(server.ui_dir)
+                except ValueError:
+                    self.send_error(403)
+                    return
+                if not target.is_file():
+                    self.send_error(404)
+                    return
+                ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+                size = target.stat().st_size
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                if not head:
+                    self.wfile.write(target.read_bytes())
+
+            def _serve_media(self, media_id: str, head: bool = False):
+                media_id = (media_id or "").strip()
+                with server._lock:
+                    fpath = server._media.get(media_id)
+                if not fpath or not fpath.is_file():
+                    self.send_error(404)
+                    return
+                ctype = mimetypes.guess_type(str(fpath))[0] or "application/octet-stream"
+                # Chromium a veces no adivina .mp4 bien
+                if fpath.suffix.lower() == ".mp4":
+                    ctype = "video/mp4"
+                elif fpath.suffix.lower() in (".m4a", ".aac"):
+                    ctype = "audio/mp4"
+                elif fpath.suffix.lower() == ".webm":
+                    ctype = "video/webm"
+                elif fpath.suffix.lower() == ".mp3":
+                    ctype = "audio/mpeg"
+                size = fpath.stat().st_size
+                range_hdr = self.headers.get("Range")
+                if range_hdr and range_hdr.startswith("bytes="):
+                    try:
+                        spec = range_hdr[6:].split(",")[0].strip()
+                        start_s, _, end_s = spec.partition("-")
+                        start = int(start_s) if start_s else 0
+                        end = int(end_s) if end_s else size - 1
+                        end = min(end, size - 1)
+                        if start > end or start < 0:
+                            raise ValueError("bad range")
+                        length = end - start + 1
+                        self.send_response(206)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                        self.send_header("Content-Length", str(length))
+                        self.end_headers()
+                        if head:
+                            return
+                        with open(fpath, "rb") as f:
+                            f.seek(start)
+                            remaining = length
+                            while remaining > 0:
+                                chunk = f.read(min(256 * 1024, remaining))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                remaining -= len(chunk)
+                        return
+                    except Exception:
+                        pass
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                if head:
+                    return
+                with open(fpath, "rb") as f:
+                    while True:
+                        chunk = f.read(256 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        return self.base_url
+
+    def media_url(self, path) -> str:
+        """Registra un archivo y devuelve URL http reproducible en el <video>."""
+        path = Path(path).resolve()
+        if not path.is_file():
+            return ""
+        with self._lock:
+            for mid, p in self._media.items():
+                if p == path:
+                    return f"{self.base_url}/media/{mid}"
+            mid = uuid.uuid4().hex[:18]
+            self._media[mid] = path
+            return f"{self.base_url}/media/{mid}"
+
+
+_local_server = None
+
+
+def get_local_server() -> LocalServer:
+    global _local_server
+    if _local_server is None:
+        _local_server = LocalServer(UI_DIR)
+        _local_server.start()
+    return _local_server
+
+
 class Api:
     """
     Métodos públicos = funciones que el JavaScript puede llamar con
     `await pywebview.api.metodo(...)`. Los atributos privados (con _) no se exponen.
     """
 
-    def __init__(self, native_frame: bool = False):
+    def __init__(self, native_frame: bool = False, server: LocalServer = None):
         self._window = None
         self._cancel = threading.Event()
         self._busy = False
@@ -69,6 +226,12 @@ class Api:
         self._pending_update = None  # último resultado de check_for_update
         self._config = engine.load_config()
         self._native_frame = native_frame
+        self._server = server
+
+    def _media_url(self, path: str) -> str:
+        if self._server and path:
+            return self._server.media_url(path)
+        return engine.file_url(path) if path else ""
 
     # ── Utilidades internas ────────────────────────────────────────────────
     def _push(self, fn: str, payload):
@@ -230,7 +393,9 @@ class Api:
     def load_result(self, media_path: str):
         """Carga media + transcripción existente para el visor."""
         try:
-            return engine.load_result_for_media(media_path, dict(self._config))
+            data = engine.load_result_for_media(media_path, dict(self._config))
+            data["media_url"] = self._media_url(data.get("path") or media_path)
+            return data
         except FileNotFoundError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001
@@ -401,7 +566,7 @@ class Api:
                     "path": info["path"],
                     "name": info["name"],
                     "kind": job.get("kind") or info.get("kind"),
-                    "media_url": job.get("media_url") or engine.file_url(info["path"]),
+                    "media_url": self._media_url(info["path"]),
                     "output_path": job["output_path"],
                     "format": job.get("format") or self._config.get("format") or "txt",
                     "segments": job.get("segments") or [],
@@ -555,11 +720,12 @@ class Api:
 
 def main():
     native = "--native-frame" in sys.argv
-    api = Api(native_frame=native)
+    server = get_local_server()
+    api = Api(native_frame=native, server=server)
 
     window = webview.create_window(
         "Transcriptor — Voz a texto con hablantes",
-        url=str(UI_DIR / "index.html"),
+        url=server.base_url + "/",
         js_api=api,
         width=1120,
         height=840,

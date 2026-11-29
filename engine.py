@@ -38,7 +38,7 @@ def _hidden(**kwargs):
 APP_DIR = Path(__file__).resolve().parent
 
 # Versión de la app (única fuente de verdad; el instalador la lee de aquí)
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 
 # Releases en GitHub: la app consulta la última y se actualiza sola
 GITHUB_OWNER = "diegovergarabustamante-boop"

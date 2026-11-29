@@ -981,19 +981,43 @@ function displayName(spk) {
 function setMediaPlayer(res) {
   const player = $("#mediaPlayer");
   const fallback = $("#mediaFallback");
-  player.pause();
+  try { player.pause(); } catch { /* ignore */ }
   player.removeAttribute("src");
+  while (player.firstChild) player.removeChild(player.firstChild);
   player.load();
   const url = res.media_url || "";
   if (!url) {
     player.hidden = true;
     fallback.hidden = false;
+    fallback.textContent = "No hay ruta de video/audio para este resultado.";
     return;
   }
   player.hidden = false;
   fallback.hidden = true;
-  player.src = url;
-  player.onerror = () => { player.hidden = true; fallback.hidden = false; };
+  // <source> ayuda a Chromium/WebView2 a elegir el demuxer
+  const src = document.createElement("source");
+  src.src = url;
+  const kind = (res.kind || "").toLowerCase();
+  const name = (res.name || res.path || "").toLowerCase();
+  if (name.endsWith(".mp4") || name.endsWith(".m4v")) src.type = "video/mp4";
+  else if (name.endsWith(".webm")) src.type = "video/webm";
+  else if (name.endsWith(".mp3")) src.type = "audio/mpeg";
+  else if (name.endsWith(".wav")) src.type = "audio/wav";
+  else if (name.endsWith(".m4a") || name.endsWith(".aac")) src.type = "audio/mp4";
+  else if (name.endsWith(".ogg") || name.endsWith(".oga")) src.type = "audio/ogg";
+  // sin type genérico (video/* / audio/*) — Chromium a veces lo rechaza
+  player.appendChild(src);
+  player.load();
+  player.onerror = () => {
+    player.hidden = true;
+    fallback.hidden = false;
+    const ext = (name.split(".").pop() || "").toUpperCase();
+    fallback.textContent = ext && !["MP4", "WEBM", "MP3", "WAV", "M4A", "OGG"].includes(ext)
+      ? `Este formato (${ext}) puede no reproducirse en el visor. Usa «Abrir archivo» o convierte a MP4.`
+      : "No se pudo cargar el medio en el visor. Usa «Abrir archivo».";
+  };
+  // Si carga bien, asegúrate de mostrar el player
+  player.onloadeddata = () => { player.hidden = false; fallback.hidden = true; };
 }
 
 function renderSpeakerEditor(speakers) {
