@@ -14,28 +14,46 @@ Write-Host "============================================================"
 Write-Host ""
 
 # 1. Verificar Python
+# Se requiere Python 3.10 - 3.12 (whisperx/ctranslate2 no soportan 3.13+ todavia)
 $python = $null
-foreach ($cmd in @("python", "python3")) {
+$pythonArgs = @()
+foreach ($minor in @(12, 11, 10)) {
     try {
-        $ver = & $cmd --version 2>&1
-        if ($ver -match "Python 3\.(\d+)") {
-            $minor = [int]$Matches[1]
-            if ($minor -ge 9) {
-                $python = $cmd
-                Write-Host "  OK $ver encontrado ($cmd)"
-                break
-            }
+        $ver = & py "-3.$minor" --version 2>&1
+        if ($LASTEXITCODE -eq 0 -and $ver -match "Python 3\.$minor") {
+            $python = "py"
+            $pythonArgs = @("-3.$minor")
+            Write-Host "  OK $ver encontrado (py -3.$minor)"
+            break
         }
     } catch { }
 }
 
 if (-not $python) {
-    Write-Host "  ERROR: No se encontro Python 3.9+. Descargalo de https://www.python.org"
+    foreach ($cmd in @("python", "python3")) {
+        try {
+            $ver = & $cmd --version 2>&1
+            if ($ver -match "Python 3\.(\d+)") {
+                $minor = [int]$Matches[1]
+                if ($minor -ge 10 -and $minor -le 12) {
+                    $python = $cmd
+                    Write-Host "  OK $ver encontrado ($cmd)"
+                    break
+                }
+            }
+        } catch { }
+    }
+}
+
+if (-not $python) {
+    Write-Host "  ERROR: No se encontro Python 3.10, 3.11 o 3.12."
+    Write-Host "  Las versiones 3.13+ aun no son compatibles con whisperx/ctranslate2."
+    Write-Host "  Descarga Python 3.12 de https://www.python.org/downloads/"
     exit 1
 }
 
 # 2. Crear entorno virtual
-$venvPath   = Join-Path $ScriptDir "venv"
+$venvPath   = Join-Path $ScriptDir ".venv"
 $venvPython = Join-Path $venvPath "Scripts\python.exe"
 $venvPip    = Join-Path $venvPath "Scripts\pip.exe"
 
@@ -54,7 +72,7 @@ if (Test-Path $venvPath) {
 if (-not (Test-Path $venvPath)) {
     Write-Host ""
     Write-Host "  Creando entorno virtual en: $venvPath"
-    & $python -m venv $venvPath
+    & $python @pythonArgs -m venv $venvPath
     Write-Host "  OK Entorno virtual creado."
 }
 
@@ -106,8 +124,7 @@ Write-Host "============================================================"
 Write-Host "  Instalacion completada."
 Write-Host ""
 Write-Host "  Para ejecutar el programa:"
-Write-Host "    python transcriber.py"
-Write-Host ""
-Write-Host "  (Cualquier Python sirve - el script usara el venv solo)"
+Write-Host "    .\.venv\Scripts\Activate.ps1"
+Write-Host "    python transcriber.py <archivo> [opciones]"
 Write-Host "============================================================"
 Write-Host ""

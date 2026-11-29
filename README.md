@@ -10,8 +10,10 @@ Programa que:
 
 ## Requisitos previos
 
-### 1. Python 3.9 o superior
+### 1. Python 3.10, 3.11 o 3.12
 Descarga desde https://www.python.org/downloads/
+
+> **Importante:** Python 3.13 o superior **no** es compatible todavía (`whisperx`, `ctranslate2` y `pyannote` no publican paquetes para esas versiones). Si tienes una versión más nueva, instala 3.12 en paralelo; ambas pueden convivir.
 
 ### 2. FFmpeg
 Necesario para extraer audio de archivos de video.
@@ -25,14 +27,19 @@ Necesario para extraer audio de archivos de video.
 4. Verifica: abre una terminal nueva y escribe `ffmpeg -version`
 
 ### 3. Dependencias de Python
-Abre una terminal en esta carpeta y ejecuta:
+Abre una terminal en esta carpeta y ejecuta (Windows / PowerShell):
 
-```bash
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-> **GPU (opcional, mucho más rápido):** Si tienes una GPU NVIDIA, instala PyTorch con CUDA:
-> ```bash
+O simplemente ejecuta `.\setup.ps1`, que hace lo mismo y detecta GPU automáticamente.
+
+> **GPU (opcional, mucho más rápido):** Si tienes una GPU NVIDIA, instala PyTorch con CUDA antes del resto:
+> ```powershell
 > pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
 > pip install -r requirements.txt
 > ```

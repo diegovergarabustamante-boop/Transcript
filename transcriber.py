@@ -26,6 +26,12 @@ def _candidate_pythons() -> list:
     user = Path.home()
     candidates = []
 
+    # 0. Entorno virtual del proyecto (creado por setup.ps1): tiene prioridad
+    project_dir = Path(__file__).resolve().parent
+    for venv_name in (".venv", "venv"):
+        candidates.append(project_dir / venv_name / "Scripts" / "python.exe")  # Windows
+        candidates.append(project_dir / venv_name / "bin" / "python")          # Linux/macOS
+
     # Bases de conda/miniconda/anaconda mas comunes en Windows
     for base_name in ("miniconda3", "anaconda3", "miniforge3", "mambaforge"):
         base = user / base_name
@@ -99,6 +105,12 @@ def _ensure_whisperx():
             os.execv(str(candidate), [str(candidate)] + sys.argv)
 
     # Ninguno encontrado: continuar y mostrar error mas tarde con instrucciones
+    if sys.version_info >= (3, 13):
+        print(
+            f"\n  AVISO: estas usando Python {sys.version_info.major}.{sys.version_info.minor}, "
+            "que todavia no es compatible con whisperx/ctranslate2.\n"
+            "  Instala Python 3.12 y ejecuta .\\setup.ps1 (crea el entorno .venv).\n"
+        )
 
 
 _ensure_whisperx()

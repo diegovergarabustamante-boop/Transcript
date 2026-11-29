@@ -1,3 +1,6 @@
 Videos a transcribir/
 .transcriber_config.json
 .hf_token
+.venv/
+venv/
+__pycache__/
