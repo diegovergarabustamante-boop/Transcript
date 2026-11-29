@@ -50,7 +50,15 @@ Abre PowerShell en esta carpeta y ejecuta:
 .\setup.ps1
 ```
 
-Crea el entorno `.venv`, detecta si tienes GPU NVIDIA e instala todo. O hazlo a mano:
+Crea el entorno `.venv`, detecta si tienes GPU NVIDIA e instala todo.
+
+> Ejecútalo desde una terminal **PowerShell** abierta en esta carpeta (sirve la terminal integrada de VS Code/Cursor o una externa). Si Windows dice que "la ejecución de scripts está deshabilitada", usa:
+> ```powershell
+> powershell -ExecutionPolicy Bypass -File .\setup.ps1
+> ```
+> No hagas doble clic sobre el archivo: la ventana se cierra al terminar y no verías los mensajes.
+
+O hazlo a mano:
 
 ```powershell
 py -3.12 -m venv .venv
