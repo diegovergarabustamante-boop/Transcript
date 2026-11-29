@@ -90,7 +90,19 @@ Sin este paso el programa transcribe, pero **no** diferencia hablantes (todo sal
 
 ## Uso
 
-### 1. Iniciar el programa
+### Interfaz gráfica (recomendada)
+
+Haz doble clic en **`Transcriptor.bat`** (o ejecuta `python app.py` con el entorno activado).
+
+1. Arrastra un audio o video a la ventana, o haz clic para elegirlo.
+2. Ajusta modelo, idioma, formato y cantidad de hablantes en el panel derecho.
+3. Pulsa el botón del token para ver la guía paso a paso (con los enlaces) y verificar que tu cuenta tiene acceso a los modelos.
+4. Pulsa **Iniciar transcripción**: verás el porcentaje por etapa, el tiempo transcurrido y un registro en vivo. Puedes cancelar en cualquier momento.
+5. Al terminar verás la transcripción con un color por hablante, y podrás copiarla o abrir el archivo.
+
+### Consola
+
+#### 1. Iniciar el programa
 ```powershell
 .\.venv\Scripts\Activate.ps1
 python transcriber.py

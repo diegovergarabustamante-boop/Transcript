@@ -14,3 +14,6 @@ torchaudio
 
 # HuggingFace hub (for downloading diarization models)
 huggingface_hub
+
+# Graphical interface (app.py): window with HTML/CSS/JS
+pywebview

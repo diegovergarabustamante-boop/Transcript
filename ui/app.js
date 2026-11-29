@@ -1,0 +1,576 @@
+/* Transcriptor — lógica de la interfaz.
+   Habla con Python mediante window.pywebview.api.* y recibe eventos en window.__bridge.*
+   Si se abre en un navegador normal (sin Python) usa una API simulada para poder diseñar. */
+"use strict";
+
+const $ = (s, root = document) => root.querySelector(s);
+const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+
+const SPEAKER_COLORS = ["#22d3ee", "#a78bfa", "#fbbf24", "#f472b6", "#4ade80", "#fb923c", "#60a5fa", "#f87171"];
+const STAGES = ["Audio", "Transcribir", "Alinear", "Hablantes"];
+// Peso de cada etapa en el porcentaje total (estimación)
+const WEIGHTS_WITH_SPK = [4, 50, 10, 36];
+const WEIGHTS_NO_SPK = [5, 80, 15, 0];
+
+const state = {
+  init: null,
+  cfg: null,
+  file: null,
+  system: null,
+  running: false,
+  lastStage: -1,
+  hasToken: false,
+  speakerColors: {},
+  resultGroups: [],
+};
+
+let api = null;
+
+/* ─────────────────────────── utilidades ─────────────────────────── */
+function toast(msg, ms = 2600) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => t.classList.remove("show"), ms);
+}
+const clock = (s) => {
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+  const mm = String(m).padStart(2, "0"), ss = String(x).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+};
+function showView(id) {
+  $$(".view").forEach((v) => v.classList.toggle("active", v.id === id));
+}
+function openUrl(url) { api.open_url(url); }
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-url]");
+  if (el) { e.preventDefault(); openUrl(el.dataset.url); }
+});
+
+const ICON_VIDEO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="13" height="14" rx="2.5"/><path d="M16 10l5-3v10l-5-3z"/></svg>';
+const ICON_AUDIO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>';
+const ICON_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+const ICON_LINK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5"/></svg>';
+
+/* ─────────────────────────── ajustes ─────────────────────────── */
+function renderSettings() {
+  const { models, languages, formats } = state.init;
+  const cfg = state.cfg;
+
+  // Modelos
+  const grid = $("#models");
+  grid.innerHTML = "";
+  models.forEach((m) => {
+    const parts = m.desc.split("|").map((x) => x.trim());
+    const ram = (parts[2] || "").replace("← recomendado", "").replace("RAM", "").trim();
+    const el = document.createElement("div");
+    el.className = "model" + (m.id === cfg.model ? " sel" : "");
+    el.dataset.id = m.id;
+    el.innerHTML = `${m.id === "small" ? '<span class="star" title="Recomendado">★</span>' : ""}<div class="n">${m.id}</div><div class="r">${ram}</div>`;
+    el.onclick = () => { cfg.model = m.id; renderSettings(); persist(); };
+    grid.appendChild(el);
+  });
+  const cur = models.find((m) => m.id === cfg.model);
+  if (cur) {
+    const p = cur.desc.split("|").map((x) => x.trim());
+    $("#modelDesc").textContent = `${p[0]} · ${p[1]}`;
+  }
+
+  // Idioma
+  const sel = $("#lang");
+  if (!sel.options.length) {
+    languages.forEach((l) => sel.add(new Option(l.id === "auto" ? "Detectar automáticamente" : `${l.name}  (${l.id})`, l.id)));
+    sel.onchange = () => { cfg.language = sel.value; persist(); updateHint(); };
+  }
+  sel.value = cfg.language || "auto";
+
+  // Formato
+  const seg = $("#formatSeg");
+  seg.innerHTML = "";
+  formats.forEach((f) => {
+    const b = document.createElement("button");
+    b.textContent = f.id.toUpperCase();
+    b.title = f.desc;
+    if (f.id === cfg.format) b.className = "sel";
+    b.onclick = () => { cfg.format = f.id; renderSettings(); persist(); };
+    seg.appendChild(b);
+  });
+
+  $("#minSp").value = cfg.min_speakers || "";
+  $("#maxSp").value = cfg.max_speakers || "";
+  renderToken();
+  updateHint();
+}
+
+function renderToken() {
+  const has = state.cfg.has_token;
+  state.hasToken = has;
+  const card = $("#tokenCard");
+  card.className = "token-card " + (has ? "ok" : "warn");
+  $("#tokenTitle").textContent = has ? "Hablantes activados" : "Sin token — un solo hablante";
+  $("#tokenSub").textContent = has ? state.cfg.token_masked : "Toca para configurar";
+}
+
+function updateHint() {
+  const c = state.cfg;
+  const lang = $("#lang").selectedOptions[0]?.textContent.replace(/\s*\(.*\)/, "") || "Auto";
+  const spk = c.max_speakers ? `hasta ${c.max_speakers} hablantes` : "hablantes auto";
+  $("#startHint").innerHTML = `<b>${c.model}</b> · ${lang} · ${c.format.toUpperCase()} · ${state.hasToken ? spk : "sin identificar hablantes"}`;
+}
+
+function currentSettings() {
+  const c = state.cfg;
+  return {
+    model: c.model, language: c.language || "auto", format: c.format,
+    min_speakers: $("#minSp").value || null, max_speakers: $("#maxSp").value || null,
+  };
+}
+async function persist() {
+  const s = currentSettings();
+  state.cfg.min_speakers = s.min_speakers ? +s.min_speakers : null;
+  state.cfg.max_speakers = s.max_speakers ? +s.max_speakers : null;
+  try { await api.save_settings(s); } catch (e) { /* ignorar */ }
+  updateHint();
+}
+
+/* ─────────────────────────── archivo ─────────────────────────── */
+function setFile(info) {
+  if (!info) return;
+  if (info.error) { toast(info.error, 4000); return; }
+  state.file = info;
+  document.body.classList.add("has-file");
+  $("#homeGrid").classList.add("has-file");
+  const card = $("#fileCard");
+  card.classList.add("show");
+  $("#fileIco").innerHTML = info.kind === "video" ? ICON_VIDEO : ICON_AUDIO;
+  $("#fileName").textContent = info.name;
+  $("#fileSub").textContent = `${info.kind === "video" ? "VIDEO" : "AUDIO"} · ${info.size_mb} MB`;
+  $("#dropTitle").textContent = "Suelta otro archivo para reemplazarlo";
+  $("#btnStart").disabled = false;
+}
+async function pickFile() {
+  const info = await api.pick_file();
+  setFile(info);
+}
+
+/* ─────────────────────────── token / modal ─────────────────────────── */
+function renderGatedLinks(status = {}) {
+  const box = $("#gatedLinks");
+  box.innerHTML = "";
+  state.init.gated_models.forEach((m) => {
+    const b = document.createElement("button");
+    b.className = "link-row";
+    b.dataset.url = `https://huggingface.co/${m}`;
+    const st = status[m];
+    b.innerHTML = `${ICON_LINK}<span>${m}</span><span class="st ${st === true ? "ok" : st === false ? "bad" : ""}">${st === true ? "✓ acceso" : st === false ? "✗ sin acceso" : ""}</span>`;
+    box.appendChild(b);
+  });
+}
+function openTokenModal() {
+  $("#modalToken").classList.add("show");
+  $("#tokenInput").value = "";
+  $("#verifyBox").textContent = "";
+  $("#verifyBox").className = "verify-box";
+  $("#btnDelTok").style.visibility = state.cfg.has_token ? "visible" : "hidden";
+  renderGatedLinks();
+  if (state.cfg.has_token) {
+    $("#tokenInput").placeholder = `${state.cfg.token_masked} (guardado) — pega uno nuevo para cambiarlo`;
+    runVerify(); // comprueba el token ya guardado
+  } else {
+    $("#tokenInput").placeholder = "hf_xxxxxxxxxxxxxxxxxxxx";
+  }
+}
+function closeTokenModal() { $("#modalToken").classList.remove("show"); }
+
+async function runVerify(token) {
+  const box = $("#verifyBox");
+  box.className = "verify-box";
+  box.textContent = "Verificando acceso a los modelos…";
+  const res = await api.verify_token(token || null);
+  renderGatedLinks(res.models || {});
+  if (!res.valid) {
+    box.className = "verify-box bad";
+    box.textContent = "✗ " + (res.error || "Token inválido.");
+    return false;
+  }
+  const all = Object.values(res.models || {});
+  const okAll = all.length && all.every(Boolean);
+  const anyOk = all.some(Boolean);
+  if (okAll) {
+    box.className = "verify-box ok";
+    box.textContent = `✓ Token válido (${res.user}). Acceso a los 3 modelos confirmado.`;
+  } else if (anyOk) {
+    box.className = "verify-box bad";
+    box.textContent = `Token válido (${res.user}), pero falta aceptar los términos de algún modelo (marcados en rojo). Ábrelos y pulsa “Agree and access repository”.`;
+  } else {
+    box.className = "verify-box bad";
+    box.textContent = `Token válido (${res.user}), pero tu cuenta aún no aceptó los términos de los modelos del paso 2.`;
+  }
+  return okAll;
+}
+
+async function saveToken() {
+  const typed = $("#tokenInput").value.trim();
+  if (typed) {
+    const r = await api.save_token(typed);
+    if (!r.ok) { const b = $("#verifyBox"); b.className = "verify-box bad"; b.textContent = "✗ " + r.error; return; }
+    state.cfg = { ...state.cfg, ...r.config };
+    renderToken(); updateHint();
+  } else if (!state.cfg.has_token) {
+    toast("Pega tu token primero");
+    return;
+  }
+  const ok = await runVerify();
+  if (ok) { toast("Token guardado: hablantes activados ✓"); setTimeout(closeTokenModal, 900); }
+}
+
+/* ─────────────────────────── transcripción ─────────────────────────── */
+function buildStepper() {
+  const el = $("#stepper");
+  el.innerHTML = "";
+  STAGES.forEach((name, i) => {
+    const d = document.createElement("div");
+    d.className = "step";
+    d.id = "step" + i;
+    d.innerHTML = `<div class="b">${i + 1}</div><div><div class="t">${name}</div><div class="s">pendiente</div></div>`;
+    el.appendChild(d);
+  });
+}
+function setStepStates(idx) {
+  STAGES.forEach((_, i) => {
+    const d = $("#step" + i);
+    const skipped = i === 3 && !state.hasToken;
+    d.className = "step" + (skipped ? " skipped" : i < idx ? " done" : i === idx ? " active" : "");
+    $(".b", d).innerHTML = i < idx && !skipped ? ICON_CHECK : String(i + 1);
+    $(".s", d).textContent = skipped ? "omitido (sin token)" : i < idx ? "completado" : i === idx ? "en curso" : "pendiente";
+  });
+}
+
+const CIRC = 2 * Math.PI * 88;
+function setRing(pct, indeterminate) {
+  const ring = $("#ring"), bar = $("#ringBar");
+  bar.style.strokeDasharray = CIRC;
+  ring.classList.toggle("indeterminate", !!indeterminate);
+  bar.style.strokeDashoffset = CIRC * (1 - Math.max(0, Math.min(100, pct)) / 100);
+  $("#pctNum").textContent = Math.round(pct);
+}
+
+function logLine(msg, cls = "") {
+  const log = $("#log");
+  const row = document.createElement("div");
+  row.className = "l " + (cls || (/^⚠|Advertencia/.test(msg) ? "warn" : /^✗/.test(msg) ? "err" : ""));
+  const stamp = clock(state.t0 ? (Date.now() - state.t0) / 1000 : 0);
+  row.innerHTML = `<span class="t">${stamp}</span>`;
+  row.appendChild(document.createTextNode(msg));
+  log.appendChild(row);
+  log.scrollTop = log.scrollHeight;
+}
+
+async function startJob() {
+  if (!state.file) return;
+  await persist();
+  // Se prepara la vista ANTES de llamar a Python, para no perder los primeros eventos
+  state.running = true;
+  state.t0 = Date.now();
+  state.lastStage = -1;
+  $("#log").innerHTML = "";
+  $("#errBox").classList.remove("show");
+  $("#btnCancel").style.display = "";
+  $("#liveDot").style.display = "";
+  $("#elapsed").textContent = "00:00";
+  $("#stageElapsed").textContent = "00:00";
+  $("#stagePct").textContent = "—";
+  $("#stageTitle").textContent = "Preparando…";
+  $("#stageSub").textContent = state.file.name;
+  setRing(0, true);
+  buildStepper();
+  setStepStates(0);
+  logLine(`Archivo: ${state.file.name} (${state.file.size_mb} MB)`);
+  showView("viewProgress");
+
+  const r = await api.start(state.file.path, currentSettings());
+  if (!r.ok) {
+    state.running = false;
+    showView("viewHome");
+    toast(r.error, 5000);
+  }
+}
+
+const bridge = {
+  onProgress(info) {
+    if (!state.running) return;
+    const idx = info.stage_index || 0;
+    const w = state.hasToken ? WEIGHTS_WITH_SPK : WEIGHTS_NO_SPK;
+    const before = w.slice(0, idx).reduce((a, b) => a + b, 0);
+    const stagePct = info.pct == null ? 0 : info.pct;
+    const total = Math.min(99, before + (w[idx] || 0) * (stagePct / 100));
+
+    setRing(total, false);
+    $("#stageTitle").textContent = info.stage || "Preparando…";
+    $("#stageSub").textContent = `Etapa ${idx + 1} de ${state.hasToken ? 4 : 3} · ${state.file.name}`;
+    $("#elapsed").textContent = clock(info.elapsed);
+    $("#stageElapsed").textContent = clock(info.stage_elapsed);
+    $("#stagePct").textContent = info.pct == null ? "…" : Math.round(info.pct) + "%";
+    const sb = $("#stageBar");
+    sb.classList.toggle("idle", info.pct == null);
+    $("div", sb).style.width = (info.pct || 0) + "%";
+
+    if (idx !== state.lastStage) {
+      state.lastStage = idx;
+      setStepStates(idx);
+      logLine(`▸ ${info.stage}`);
+    }
+  },
+  onLog(msg) { logLine(String(msg)); },
+  onDone(res) {
+    state.running = false;
+    setRing(100, false);
+    renderResult(res);
+    showView("viewResult");
+  },
+  onCancelled() {
+    state.running = false;
+    toast("Transcripción cancelada");
+    showView("viewHome");
+  },
+  onError(msg) {
+    state.running = false;
+    $("#errText").textContent = msg;
+    $("#errBox").classList.add("show");
+    $("#btnCancel").style.display = "none";
+    $("#liveDot").style.display = "none";
+    $("#ring").classList.remove("indeterminate");
+    logLine("✗ " + msg.split("\n")[0], "err");
+  },
+  onFileDropped(info) { setFile(info); showView("viewHome"); },
+};
+window.__bridge = bridge;
+
+/* ─────────────────────────── resultado ─────────────────────────── */
+function speakerColor(spk) {
+  if (!spk) return "#8b97ad";
+  if (!state.speakerColors[spk]) {
+    state.speakerColors[spk] = SPEAKER_COLORS[Object.keys(state.speakerColors).length % SPEAKER_COLORS.length];
+  }
+  return state.speakerColors[spk];
+}
+function hexToRgba(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+}
+function renderResult(res) {
+  state.result = res;
+  state.resultGroups = res.groups || [];
+  state.speakerColors = {};
+  (res.speakers || []).forEach((s) => speakerColor(s));
+
+  $("#resTitle").textContent = `Transcripción completada en ${clock(res.elapsed)}`;
+  $("#resPath").textContent = res.output_path;
+
+  const legend = $("#legend");
+  legend.innerHTML = "";
+  if ((res.speakers || []).length) {
+    res.speakers.forEach((s) => {
+      const c = speakerColor(s);
+      const p = document.createElement("span");
+      p.className = "spk-pill";
+      p.style.cssText = `color:${c};border-color:${hexToRgba(c, .4)};background:${hexToRgba(c, .1)}`;
+      p.innerHTML = `<i style="background:${c};box-shadow:0 0 8px ${c}"></i>${s}`;
+      legend.appendChild(p);
+    });
+  } else {
+    const p = document.createElement("span");
+    p.className = "chip warn";
+    p.innerHTML = '<span class="dot"></span>Un solo hablante — configura el token para identificar hablantes';
+    p.onclick = () => { showView("viewHome"); openTokenModal(); };
+    legend.appendChild(p);
+  }
+
+  const box = $("#transcript");
+  box.innerHTML = "";
+  state.resultGroups.forEach((g) => {
+    const c = speakerColor(g.speaker);
+    const row = document.createElement("div");
+    row.className = "seg-row";
+    row.style.setProperty("--c", c);
+    row.innerHTML = '<div class="seg-time"></div><div class="seg-body"><div class="who"></div><div class="txt"></div></div>';
+    $(".seg-time", row).textContent = clock(g.start);
+    $(".who", row).textContent = g.speaker || "HABLANTE";
+    $(".txt", row).textContent = g.text;
+    box.appendChild(row);
+  });
+  if (!state.resultGroups.length) box.innerHTML = '<div class="seg-row"><div></div><div class="seg-body"><div class="txt">(sin transcripción)</div></div></div>';
+  box.scrollTop = 0;
+}
+async function copyText() {
+  const text = state.resultGroups.map((g) => `[${clock(g.start)}] ${g.speaker || "HABLANTE"}: ${g.text}`).join("\n\n");
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); ta.remove();
+  }
+  toast("Texto copiado ✓");
+}
+
+/* ─────────────────────────── sistema / avisos ─────────────────────────── */
+function banner(kind, html) {
+  const b = document.createElement("div");
+  b.className = "banner " + kind;
+  b.innerHTML = `<div class="grow">${html}</div><button class="x" title="Cerrar">✕</button>`;
+  $(".x", b).onclick = () => b.remove();
+  $("#banners").appendChild(b);
+  return b;
+}
+async function loadSystem() {
+  const chip = $("#gpuChip"), text = $("#gpuText");
+  const s = await api.get_system_info();
+  state.system = s;
+  if (s.cuda) {
+    chip.className = "chip ok";
+    text.textContent = `GPU · ${s.gpu_name || "CUDA"}`;
+  } else if (s.gpu_name) {
+    chip.className = "chip warn";
+    text.textContent = "GPU sin CUDA · modo CPU (lento)";
+    chip.onclick = () => showGpuBanner(s);
+    showGpuBanner(s);
+  } else {
+    chip.className = "chip";
+    text.textContent = "Modo CPU";
+  }
+  if (!s.ffmpeg) {
+    banner("bad", "<b>FFmpeg no está instalado.</b> Es necesario para leer audio y video. Instálalo con <code>winget install --id Gyan.FFmpeg -e</code> y reinicia la aplicación.");
+  }
+  if (!s.whisperx) {
+    banner("bad", "<b>Falta whisperx en este Python.</b> Ejecuta <code>.\\setup.ps1</code> para instalar las dependencias.");
+  }
+}
+function showGpuBanner(s) {
+  if ($("#gpuBanner")) return;
+  const b = banner("warn", `Se detectó <b>${s.gpu_name}</b>, pero PyTorch está instalado solo para CPU, así que todo será mucho más lento.<br>Para usar la GPU, cierra la app y ejecuta: <code>${s.cuda_fix_cmd}</code>`);
+  b.id = "gpuBanner";
+}
+
+/* ─────────────────────────── ventana ─────────────────────────── */
+function wireWindow() {
+  $("#wMin").onclick = () => api.win_minimize();
+  $("#wMax").onclick = () => api.win_toggle_maximize();
+  $("#wClose").onclick = () => api.win_close();
+  $("#titlebar").addEventListener("dblclick", (e) => { if (e.target.id === "titlebar") api.win_toggle_maximize(); });
+}
+
+function wireEvents() {
+  const drop = $("#drop");
+  drop.onclick = pickFile;
+  drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") pickFile(); };
+  ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove("over")));
+  // Evita que el navegador abra el archivo si se suelta fuera de la zona
+  ["dragover", "drop"].forEach((ev) => document.addEventListener(ev, (e) => e.preventDefault()));
+
+  $("#btnChange").onclick = pickFile;
+  $("#btnStart").onclick = startJob;
+  $("#tokenCard").onclick = openTokenModal;
+  $("#minSp").onchange = persist;
+  $("#maxSp").onchange = persist;
+
+  $("#modalClose").onclick = closeTokenModal;
+  $("#btnTokCancel").onclick = closeTokenModal;
+  $("#modalToken").addEventListener("mousedown", (e) => { if (e.target.id === "modalToken") closeTokenModal(); });
+  $("#btnTokSave").onclick = saveToken;
+  $("#tokenInput").addEventListener("keydown", (e) => { if (e.key === "Enter") saveToken(); });
+  $("#btnShowTok").onclick = () => { const i = $("#tokenInput"); i.type = i.type === "password" ? "text" : "password"; };
+  $("#btnDelTok").onclick = async () => {
+    state.cfg = { ...state.cfg, ...(await api.clear_token()) };
+    renderToken(); updateHint(); closeTokenModal(); toast("Token eliminado");
+  };
+
+  $("#btnCancel").onclick = () => { api.cancel(); $("#btnCancel").style.display = "none"; logLine("Cancelando… (se detendrá en cuanto termine el paso actual)", "warn"); };
+  $("#btnErrBack").onclick = () => showView("viewHome");
+
+  $("#btnOpen").onclick = () => api.open_path(state.result.output_path);
+  $("#btnReveal").onclick = () => api.reveal_path(state.result.output_path);
+  $("#btnCopy").onclick = copyText;
+  $("#btnNew").onclick = () => showView("viewHome");
+
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeTokenModal(); });
+}
+
+/* ─────────────────────────── arranque ─────────────────────────── */
+async function boot() {
+  api = window.pywebview.api;
+  state.init = await api.get_init();
+  state.cfg = state.init.config;
+  document.body.classList.toggle("native", !state.init.frameless);
+  $("#ver").textContent = "v" + state.init.version;
+  $("#formatTags").innerHTML = state.init.media_exts.map((e) => `<span>${e.replace(".", "")}</span>`).join("");
+  wireWindow();
+  wireEvents();
+  renderSettings();
+  buildStepper();
+  loadSystem();
+  if (!state.cfg.has_token) setTimeout(() => toast("Tip: configura el token para separar hablantes", 3500), 800);
+}
+
+/* API simulada: permite abrir ui/index.html en un navegador para diseñar la interfaz */
+function installMock() {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const cfg = { model: "small", language: "es", format: "txt", min_speakers: null, max_speakers: 2, has_token: true, token_masked: "hf_ovC...ZkSu" };
+  window.pywebview = { api: {
+    get_init: async () => ({
+      version: "0.1.0-mock", frameless: true, config: { ...cfg },
+      models: [["tiny", "Muy rápido  | Precisión básica    | ~1 GB RAM"], ["base", "Rápido      | Precisión buena     | ~1 GB RAM"], ["small", "Moderado    | Precisión muy buena | ~2 GB RAM  ← recomendado"], ["medium", "Lento       | Precisión excelente | ~5 GB RAM"], ["large-v2", "Muy lento   | Precisión máxima    | ~10 GB RAM"], ["large-v3", "Muy lento   | Precisión máxima+   | ~10 GB RAM"]].map(([id, desc]) => ({ id, desc })),
+      languages: [["auto", "Detectar"], ["es", "Español"], ["en", "Inglés"], ["pt", "Portugués"], ["fr", "Francés"]].map(([id, name]) => ({ id, name })),
+      formats: [{ id: "txt", desc: "TXT" }, { id: "json", desc: "JSON" }, { id: "srt", desc: "SRT" }],
+      gated_models: ["pyannote/speaker-diarization-community-1", "pyannote/speaker-diarization-3.1", "pyannote/segmentation-3.0"],
+      media_exts: [".mp3", ".wav", ".flac", ".m4a", ".mp4", ".mkv", ".mov", ".webm"],
+    }),
+    get_system_info: async () => ({ ffmpeg: true, whisperx: true, gpu_name: "NVIDIA GeForce RTX 4060", cuda: false, cuda_fix_cmd: "pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128" }),
+    pick_file: async () => ({ path: "D:/videos/reunion-prowl.mp4", name: "reunion-prowl.mp4", size_mb: 412.7, kind: "video" }),
+    save_settings: async () => ({}), save_token: async () => ({ ok: true, config: { ...cfg } }), clear_token: async () => ({ ...cfg, has_token: false }),
+    verify_token: async () => { await sleep(700); return { valid: true, user: "Diego1329", models: { "pyannote/speaker-diarization-community-1": true, "pyannote/speaker-diarization-3.1": true, "pyannote/segmentation-3.0": false } }; },
+    open_url: () => {}, open_path: () => {}, reveal_path: () => {}, cancel: () => {},
+    win_minimize: () => {}, win_toggle_maximize: () => {}, win_close: () => {},
+    start: async () => {
+      (async () => {
+        const stages = [[0, "Extrayendo audio de 'reunion-prowl.mp4'", 1500], [1, "Transcribiendo", 6000], [2, "Alineando timestamps por palabra", 3000], [3, "Identificando hablantes", 4500]];
+        const t0 = Date.now();
+        window.__bridge.onLog("Dispositivo: CPU  |  Modelo Whisper: small  |  Idioma: es");
+        for (const [i, name, dur] of stages) {
+          const s0 = Date.now();
+          window.__bridge.onProgress({ stage: name, stage_index: i, stage_total: 3, pct: null, elapsed: (Date.now() - t0) / 1000, stage_elapsed: 0 });
+          await sleep(700);
+          while (Date.now() - s0 < dur) {
+            const pct = i === 0 ? null : Math.min(100, ((Date.now() - s0) / dur) * 100);
+            window.__bridge.onProgress({ stage: name, stage_index: i, stage_total: 3, pct, elapsed: (Date.now() - t0) / 1000, stage_elapsed: (Date.now() - s0) / 1000 });
+            await sleep(400);
+          }
+        }
+        window.__bridge.onLog("Hablantes detectados: 2 — SPEAKER_00, SPEAKER_01");
+        window.__bridge.onDone({
+          output_path: "D:\\videos\\reunion-prowl.txt", elapsed: 87, speakers: ["SPEAKER_00", "SPEAKER_01"],
+          groups: [
+            { speaker: "SPEAKER_00", start: 0, text: "Buenas, ¿se escucha? ¿Viste las pruebas que te mandé? Las hice sobre la URL de producción." },
+            { speaker: "SPEAKER_01", start: 9, text: "Sí, me salieron varios bugs, los estoy arreglando. Eran errores de front-end y back-end, el smart contract no lo he tocado todavía." },
+            { speaker: "SPEAKER_00", start: 31, text: "Claro, hay que arreglar la causa raíz primero, que no sea un loop de errores." },
+            { speaker: "SPEAKER_01", start: 44, text: "Sí, sí, ya entendí cómo funciona el perpetuo: cada cierto tiempo se cobra una comisión del lado perdedor." },
+            { speaker: "SPEAKER_00", start: 62, text: "Perfecto. Primero deja Chuby Time funcionando en DevNet, después terminamos lo de los perpetuos y seguimos con las pruebas." },
+          ],
+        });
+      })();
+      return { ok: true };
+    },
+  } };
+}
+
+function whenApiReady() {
+  let done = false;
+  const go = () => { if (!done) { done = true; boot(); } };
+  if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.get_init === "function") return go();
+  window.addEventListener("pywebviewready", go);
+  // Sin pywebview (abierto en un navegador normal): usar la API simulada
+  setTimeout(() => { if (!done && !window.pywebview) { installMock(); go(); } }, 900);
+}
+whenApiReady();

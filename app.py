@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""
+Audio/Video Transcriber — interfaz gráfica
+------------------------------------------
+Ventana moderna (HTML/CSS/JS dentro de pywebview) sobre el motor engine.py.
+
+Uso:
+    python app.py                 # ventana sin marco, con barra de título propia
+    python app.py --native-frame  # ventana con marco normal de Windows
+"""
+
+import os
+import sys
+import json
+import subprocess
+import threading
+import webbrowser
+from pathlib import Path
+
+import engine
+
+# Busca un Python que tenga whisperx (el .venv del proyecto primero) y arregla el PATH
+engine.bootstrap()
+
+try:
+    import webview
+except ImportError:
+    print("Falta pywebview. Instálalo con:  pip install pywebview")
+    sys.exit(1)
+
+APP_VERSION = "0.1.0"
+UI_DIR = engine.APP_DIR / "ui"
+
+# Solo se abren enlaces https a estos dominios (el JS no puede abrir cualquier cosa)
+ALLOWED_URL_PREFIXES = (
+    "https://huggingface.co/",
+    "https://www.python.org/",
+    "https://ffmpeg.org/",
+)
+
+MEDIA_EXTS = sorted(engine.AUDIO_EXTENSIONS | engine.VIDEO_EXTENSIONS)
+
+
+class Api:
+    """
+    Métodos públicos = funciones que el JavaScript puede llamar con
+    `await pywebview.api.metodo(...)`. Los atributos privados (con _) no se exponen.
+    """
+
+    def __init__(self, native_frame: bool = False):
+        self._window = None
+        self._cancel = threading.Event()
+        self._busy = False
+        self._config = engine.load_config()
+        self._native_frame = native_frame
+
+    # ── Utilidades internas ────────────────────────────────────────────────
+    def _push(self, fn: str, payload):
+        """Envía un evento al JavaScript (window.__bridge.<fn>(payload))."""
+        if self._window is None:
+            return
+        try:
+            self._window.evaluate_js(f"window.__bridge && window.__bridge.{fn}({json.dumps(payload)})")
+        except Exception:
+            pass
+
+    def _public_config(self) -> dict:
+        c = self._config
+        return {
+            "model": c["model"],
+            "language": c["language"] or "auto",
+            "format": c["format"],
+            "min_speakers": c.get("min_speakers"),
+            "max_speakers": c.get("max_speakers"),
+            "has_token": bool(c.get("hf_token")),
+            "token_masked": engine.mask_token(c.get("hf_token")),
+        }
+
+    # ── Estado inicial ─────────────────────────────────────────────────────
+    def get_init(self):
+        return {
+            "version": APP_VERSION,
+            "frameless": not self._native_frame,
+            "config": self._public_config(),
+            "models": [{"id": m, "desc": d} for m, d in engine.MODELS],
+            "languages": [{"id": l, "name": n} for l, n in engine.LANGUAGES if l != "otro"],
+            "formats": [{"id": f, "desc": d} for f, d in engine.FORMATS],
+            "gated_models": engine.GATED_MODELS,
+            "media_exts": MEDIA_EXTS,
+        }
+
+    def get_system_info(self):
+        return engine.get_system_info()
+
+    # ── Archivos ───────────────────────────────────────────────────────────
+    def pick_file(self):
+        folder = self._config.get("input_folder") or str(engine.APP_DIR)
+        exts = ";".join(f"*{e}" for e in MEDIA_EXTS)
+        dialog_type = getattr(getattr(webview, "FileDialog", None), "OPEN", None)
+        if dialog_type is None:
+            dialog_type = webview.OPEN_DIALOG
+        result = self._window.create_file_dialog(
+            dialog_type, directory=folder, allow_multiple=False,
+            file_types=(f"Audio y video ({exts})", "Todos los archivos (*.*)"),
+        )
+        if not result:
+            return None
+        return self.file_info(result[0])
+
+    def file_info(self, path: str):
+        p = Path(path)
+        if not p.is_file():
+            return {"error": f"No se encontró el archivo: {p}"}
+        if p.suffix.lower() not in engine.AUDIO_EXTENSIONS | engine.VIDEO_EXTENSIONS:
+            return {"error": f"Formato no compatible: {p.suffix or '(sin extensión)'}"}
+        return {
+            "path": str(p),
+            "name": p.name,
+            "size_mb": round(p.stat().st_size / 1_048_576, 1),
+            "kind": "video" if p.suffix.lower() in engine.VIDEO_EXTENSIONS else "audio",
+        }
+
+    def open_path(self, path: str):
+        """Abre el archivo con el programa predeterminado."""
+        if path and os.path.exists(path) and os.name == "nt":
+            os.startfile(path)  # noqa: S606
+
+    def reveal_path(self, path: str):
+        """Muestra el archivo seleccionado en el Explorador."""
+        if path and os.path.exists(path):
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            else:
+                webbrowser.open(str(Path(path).parent))
+
+    def open_url(self, url: str):
+        if isinstance(url, str) and url.startswith(ALLOWED_URL_PREFIXES):
+            webbrowser.open(url)
+
+    # ── Ajustes y token ────────────────────────────────────────────────────
+    def save_settings(self, s: dict):
+        c = self._config
+        if s.get("model") in dict(engine.MODELS):
+            c["model"] = s["model"]
+        lang = s.get("language")
+        c["language"] = None if lang in (None, "", "auto") else str(lang)[:8]
+        if s.get("format") in engine.EXT_MAP:
+            c["format"] = s["format"]
+        for key in ("min_speakers", "max_speakers"):
+            v = s.get(key)
+            c[key] = int(v) if str(v).isdigit() and int(v) > 0 else None
+        engine.save_config(c)
+        return self._public_config()
+
+    def save_token(self, token: str):
+        token = (token or "").strip()
+        if not token.startswith("hf_") or len(token) < 10:
+            return {"ok": False, "error": "El token debe empezar con 'hf_'."}
+        engine.save_token(token)
+        self._config["hf_token"] = token
+        return {"ok": True, "config": self._public_config()}
+
+    def clear_token(self):
+        engine.delete_token()
+        self._config["hf_token"] = None
+        return self._public_config()
+
+    def verify_token(self, token: str = None):
+        token = (token or "").strip() or self._config.get("hf_token")
+        if not token:
+            return {"valid": False, "user": None, "models": {}, "error": "No hay token."}
+        return engine.verify_hf_token(token)
+
+    # ── Transcripción ──────────────────────────────────────────────────────
+    def start(self, path: str, settings: dict):
+        if self._busy:
+            return {"ok": False, "error": "Ya hay una transcripción en curso."}
+        info = self.file_info(path)
+        if "error" in info:
+            return {"ok": False, "error": info["error"]}
+        if not engine.check_ffmpeg():
+            return {"ok": False, "error": "FFmpeg no está instalado. Instálalo con:  "
+                                          "winget install --id Gyan.FFmpeg -e"}
+        self.save_settings(settings or {})
+        self._config["input_folder"] = str(Path(path).parent)
+        engine.save_config(self._config)
+
+        self._cancel.clear()
+        self._busy = True
+        threading.Thread(target=self._worker, args=(path,), daemon=True).start()
+        return {"ok": True}
+
+    def cancel(self):
+        self._cancel.set()
+        return True
+
+    def _worker(self, path: str):
+        reporter = engine.ProgressReporter(
+            emit=lambda info: self._push("onProgress", info),
+            interval=1.0,
+            cancel_event=self._cancel,
+        )
+        try:
+            job = engine.run_job(
+                path, dict(self._config), reporter=reporter,
+                log=lambda msg: self._push("onLog", msg),
+            )
+            self._push("onDone", {
+                "output_path": job["output_path"],
+                "groups": job["groups"],
+                "speakers": job["speakers"],
+                "elapsed": reporter.snapshot()["elapsed"],
+            })
+        except engine.CancelledError:
+            self._push("onCancelled", True)
+        except Exception as exc:  # noqa: BLE001
+            self._push("onError", f"{type(exc).__name__}: {exc}"[:1500])
+        finally:
+            reporter.stop()
+            self._busy = False
+
+    # ── Controles de ventana (barra de título propia) ───────────────────────
+    def win_minimize(self):
+        self._window.minimize()
+
+    def win_toggle_maximize(self):
+        # pywebview no expone el estado; alternamos con un flag
+        if getattr(self, "_maximized", False):
+            self._window.restore()
+        else:
+            self._window.maximize()
+        self._maximized = not getattr(self, "_maximized", False)
+
+    def win_close(self):
+        self._window.destroy()
+
+
+def main():
+    native = "--native-frame" in sys.argv
+    api = Api(native_frame=native)
+
+    window = webview.create_window(
+        "Transcriptor — Voz a texto con hablantes",
+        url=str(UI_DIR / "index.html"),
+        js_api=api,
+        width=1120,
+        height=840,
+        min_size=(940, 700),
+        background_color="#070b14",
+        frameless=not native,
+        easy_drag=False,
+        text_select=True,
+    )
+    api._window = window
+
+    def on_loaded():
+        # Arrastrar y soltar un archivo sobre la ventana
+        try:
+            from webview.dom import DOMEventHandler
+
+            def on_drop(e):
+                files = (e.get("dataTransfer") or {}).get("files") or []
+                if files:
+                    path = files[0].get("pywebviewFullPath")
+                    if path:
+                        api._push("onFileDropped", api.file_info(path))
+
+            window.dom.document.events.drop += DOMEventHandler(on_drop, True, True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"(arrastrar y soltar no disponible: {exc})")
+
+    window.events.loaded += on_loaded
+    webview.start(debug="--debug" in sys.argv)
+
+
+if __name__ == "__main__":
+    main()

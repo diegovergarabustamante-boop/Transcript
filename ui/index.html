@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Transcriptor</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="bg-glow g1"></div>
+  <div class="bg-glow g2"></div>
+  <div class="bg-grid"></div>
+
+  <!-- ─── Barra de título propia (arrastrable) ─── -->
+  <header class="titlebar pywebview-drag-region" id="titlebar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 24 24" fill="none" stroke="url(#lg)" stroke-width="2.2" stroke-linecap="round">
+        <defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs>
+        <path d="M3 12v0M7 8v8M11 4v16M15 7v10M19 10v4M22 12v0"/>
+      </svg>
+      <span>Transcriptor</span><span class="ver" id="ver"></span>
+    </div>
+    <div class="spacer"></div>
+    <div class="chip" id="gpuChip"><span class="dot"></span><span id="gpuText">Detectando hardware…</span></div>
+    <div class="winbtns">
+      <button class="winbtn" id="wMin" title="Minimizar"><svg viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+      <button class="winbtn" id="wMax" title="Maximizar"><svg viewBox="0 0 12 12" fill="none"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.4" stroke="currentColor" stroke-width="1.3"/></svg></button>
+      <button class="winbtn close" id="wClose" title="Cerrar"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg></button>
+    </div>
+  </header>
+
+  <div id="banners"></div>
+
+  <main>
+    <!-- ═══════════════ INICIO ═══════════════ -->
+    <section class="view active" id="viewHome">
+      <div class="home" id="homeGrid">
+        <div class="left">
+          <div class="hero">
+            <h1>Convierte voz en <span>texto</span>, con hablantes</h1>
+            <p>Transcribe audio o video y separa quién dijo qué. Todo se procesa en tu PC.</p>
+          </div>
+
+          <div class="drop" id="drop" tabindex="0">
+            <div>
+              <div class="orb">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
+              </div>
+              <h2 id="dropTitle">Suelta tu audio o video aquí</h2>
+              <p>o haz clic para elegir un archivo</p>
+              <div class="formats" id="formatTags"></div>
+            </div>
+          </div>
+
+          <div class="card file-card" id="fileCard">
+            <div class="file-ico" id="fileIco"></div>
+            <div class="file-meta">
+              <div class="file-name" id="fileName"></div>
+              <div class="file-sub" id="fileSub"></div>
+            </div>
+            <button class="btn sm" id="btnChange">Cambiar</button>
+          </div>
+
+          <button class="btn primary" id="btnStart" disabled>
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13a1 1 0 001.5.86l10.5-6.5a1 1 0 000-1.72L9.5 4.64A1 1 0 008 5.5z"/></svg>
+            Iniciar transcripción
+          </button>
+          <div class="start-hint" id="startHint"></div>
+        </div>
+
+        <aside class="card settings">
+          <h3>Ajustes</h3>
+
+          <div class="field">
+            <div class="field-head"><label>Modelo de Whisper</label><span class="note" id="modelNote"></span></div>
+            <div class="models" id="models"></div>
+            <div class="model-desc" id="modelDesc"></div>
+          </div>
+
+          <div class="field">
+            <label for="lang">Idioma del audio</label>
+            <select id="lang"></select>
+          </div>
+
+          <div class="field">
+            <label>Formato de salida</label>
+            <div class="seg" id="formatSeg"></div>
+          </div>
+
+          <div class="field">
+            <div class="field-head"><label>Cantidad de hablantes</label><span class="note">vacío = automático</span></div>
+            <div class="two">
+              <div class="num"><input type="number" min="1" max="20" id="minSp" placeholder="auto"><small>Mínimo</small></div>
+              <div class="num"><input type="number" min="1" max="20" id="maxSp" placeholder="auto"><small>Máximo</small></div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Identificar hablantes</label>
+            <div class="token-card" id="tokenCard">
+              <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M10.8 12.2L20 3M16 7l3 3"/></svg></div>
+              <div><div class="t" id="tokenTitle"></div><div class="s" id="tokenSub"></div></div>
+              <div class="go">›</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ═══════════════ PROGRESO ═══════════════ -->
+    <section class="view" id="viewProgress">
+      <div class="progress-wrap">
+        <div class="card prog-card">
+          <div class="ring" id="ring">
+            <svg viewBox="0 0 200 200">
+              <defs><linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22d3ee"/><stop offset=".55" stop-color="#6366f1"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs>
+              <circle class="track" cx="100" cy="100" r="88"/>
+              <circle class="bar" id="ringBar" cx="100" cy="100" r="88"/>
+            </svg>
+            <div class="center"><div class="pct"><span id="pctNum">0</span><small>%</small></div><div class="lbl">progreso total</div></div>
+          </div>
+          <div class="stage-info">
+            <h2 id="stageTitle">Preparando…</h2>
+            <div class="sub" id="stageSub"></div>
+            <div class="stat-row">
+              <div class="stat"><div class="k">Transcurrido</div><div class="v" id="elapsed">00:00</div></div>
+              <div class="stat"><div class="k">Etapa actual</div><div class="v" id="stagePct">—</div></div>
+              <div class="stat"><div class="k">En esta etapa</div><div class="v" id="stageElapsed">00:00</div></div>
+            </div>
+            <div class="stage-bar idle" id="stageBar"><div></div></div>
+          </div>
+        </div>
+
+        <div class="stepper" id="stepper"></div>
+
+        <div class="card errbox" id="errBox">
+          <h3>La transcripción no pudo completarse</h3>
+          <pre id="errText"></pre>
+          <button class="btn" id="btnErrBack">Volver al inicio</button>
+        </div>
+
+        <div class="card log-card">
+          <div class="log-head"><span class="live" id="liveDot"></span> Registro en vivo</div>
+          <div class="log" id="log"></div>
+        </div>
+
+        <div class="prog-actions"><button class="btn danger" id="btnCancel">Cancelar transcripción</button></div>
+      </div>
+    </section>
+
+    <!-- ═══════════════ RESULTADO ═══════════════ -->
+    <section class="view" id="viewResult">
+      <div class="result">
+        <div class="card res-head">
+          <div class="res-ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+          <div class="res-title">
+            <h2 id="resTitle">Transcripción completada</h2>
+            <p id="resPath"></p>
+          </div>
+          <div class="res-actions">
+            <button class="btn sm" id="btnOpen">Abrir archivo</button>
+            <button class="btn sm" id="btnReveal">Mostrar en carpeta</button>
+            <button class="btn sm" id="btnCopy">Copiar texto</button>
+            <button class="btn sm primary" id="btnNew" style="font-size:12.5px;padding:7px 14px">Nueva transcripción</button>
+          </div>
+        </div>
+        <div class="legend" id="legend"></div>
+        <div class="card transcript" id="transcript"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ═══════════════ MODAL TOKEN ═══════════════ -->
+  <div class="modal" id="modalToken">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2>Identificar hablantes</h2>
+          <p>Usa modelos gratuitos de pyannote que requieren aceptar sus términos en HuggingFace (una sola vez).</p>
+        </div>
+        <button class="x" id="modalClose">✕</button>
+      </div>
+      <div class="steps">
+        <div class="mstep">
+          <div class="num-b">1</div>
+          <div>
+            <h4>Crea una cuenta gratuita</h4>
+            <p>Si ya tienes una, salta al paso 2.</p>
+            <div class="links"><button class="link-row" data-url="https://huggingface.co/join"><span>huggingface.co/join</span><span class="st">↗</span></button></div>
+          </div>
+        </div>
+        <div class="mstep">
+          <div class="num-b">2</div>
+          <div>
+            <h4>Acepta los términos de los 3 modelos</h4>
+            <p>Abre cada enlace con tu sesión iniciada y pulsa <b>“Agree and access repository”</b>.</p>
+            <div class="links" id="gatedLinks"></div>
+          </div>
+        </div>
+        <div class="mstep">
+          <div class="num-b">3</div>
+          <div>
+            <h4>Crea un token y pégalo aquí</h4>
+            <p>Tipo <b>Read</b>. Si usas <i>fine-grained</i>, activa “Read access to public gated repos”.</p>
+            <div class="links" style="margin-bottom:10px"><button class="link-row" data-url="https://huggingface.co/settings/tokens"><span>huggingface.co/settings/tokens</span><span class="st">↗</span></button></div>
+            <div class="token-row">
+              <input class="token-input" id="tokenInput" type="password" placeholder="hf_xxxxxxxxxxxxxxxxxxxx" autocomplete="off" spellcheck="false">
+              <button class="btn sm" id="btnShowTok" title="Mostrar / ocultar">👁</button>
+            </div>
+            <div class="verify-box" id="verifyBox"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn sm danger" id="btnDelTok" style="visibility:hidden">Eliminar token guardado</button>
+        <div style="display:flex;gap:8px">
+          <button class="btn sm ghost" id="btnTokCancel">Omitir</button>
+          <button class="btn sm primary" id="btnTokSave" style="font-size:13px;padding:8px 16px">Guardar y verificar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>

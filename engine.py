@@ -1,0 +1,786 @@
+#!/usr/bin/env python3
+"""
+Motor de transcripción + identificación de hablantes
+----------------------------------------------------
+Lógica reutilizable (sin menús ni interfaz). La usan:
+  - transcriber.py : interfaz de consola
+  - app.py         : interfaz gráfica (pywebview)
+
+Los imports pesados (whisperx, torch) son perezosos: importar este módulo es rápido.
+"""
+
+import os
+import sys
+import json
+import time
+import gc
+import inspect
+import threading
+import subprocess
+from pathlib import Path
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Rutas
+# ─────────────────────────────────────────────────────────────────────────────
+
+APP_DIR = Path(__file__).resolve().parent
+# En una instalación empaquetada se puede redirigir con TRANSCRIBER_DATA_DIR
+DATA_DIR = Path(os.environ.get("TRANSCRIBER_DATA_DIR") or APP_DIR)
+
+TOKEN_FILE = DATA_DIR / ".hf_token"
+CONFIG_FILE = DATA_DIR / ".transcriber_config.json"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Constantes
+# ─────────────────────────────────────────────────────────────────────────────
+
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".wma", ".opus"}
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts"}
+
+MODELS = [
+    ("tiny",     "Muy rápido  | Precisión básica    | ~1 GB RAM"),
+    ("base",     "Rápido      | Precisión buena     | ~1 GB RAM"),
+    ("small",    "Moderado    | Precisión muy buena | ~2 GB RAM  ← recomendado"),
+    ("medium",   "Lento       | Precisión excelente | ~5 GB RAM"),
+    ("large-v2", "Muy lento   | Precisión máxima    | ~10 GB RAM"),
+    ("large-v3", "Muy lento   | Precisión máxima+   | ~10 GB RAM"),
+]
+
+LANGUAGES = [
+    ("auto", "Detectar automáticamente"),
+    ("es",   "Español"),
+    ("en",   "Inglés"),
+    ("pt",   "Portugués"),
+    ("fr",   "Francés"),
+    ("de",   "Alemán"),
+    ("it",   "Italiano"),
+    ("ja",   "Japonés"),
+    ("zh",   "Chino"),
+    ("ar",   "Árabe"),
+    ("ru",   "Ruso"),
+    ("otro", "Otro idioma (ingresar código manualmente)"),
+]
+
+FORMATS = [
+    ("txt",  "TXT  — Texto legible agrupado por hablante"),
+    ("json", "JSON — Datos estructurados con tiempos exactos"),
+    ("srt",  "SRT  — Subtítulos estándar"),
+]
+
+EXT_MAP = {"txt": ".txt", "json": ".json", "srt": ".srt"}
+
+# Modelos de HuggingFace cuyos términos hay que aceptar para identificar hablantes
+GATED_MODELS = [
+    "pyannote/speaker-diarization-community-1",
+    "pyannote/speaker-diarization-3.1",
+    "pyannote/segmentation-3.0",
+]
+
+TORCH_CUDA_CMD = (
+    "pip install torch==2.8.0 torchaudio==2.8.0 "
+    "--index-url https://download.pytorch.org/whl/cu128"
+)
+
+
+class CancelledError(Exception):
+    """El usuario canceló la transcripción."""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Arranque: buscar un Python que tenga whisperx y ajustar el PATH
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _candidate_pythons() -> list:
+    """
+    Devuelve ejecutables Python candidatos donde whisperx podría estar
+    instalado (.venv del proyecto, conda, miniconda, anaconda, PATH...).
+    """
+    user = Path.home()
+    candidates = []
+
+    # 0. Entorno virtual del proyecto (creado por setup.ps1): tiene prioridad
+    for venv_name in (".venv", "venv"):
+        candidates.append(APP_DIR / venv_name / "Scripts" / "python.exe")  # Windows
+        candidates.append(APP_DIR / venv_name / "bin" / "python")          # Linux/macOS
+
+    # Bases de conda/miniconda/anaconda más comunes en Windows
+    for base_name in ("miniconda3", "anaconda3", "miniforge3", "mambaforge"):
+        base = user / base_name
+        candidates.append(base / "python.exe")
+        candidates.append(base / "envs" / "base" / "python.exe")
+        envs_dir = base / "envs"
+        if envs_dir.is_dir():
+            for env in envs_dir.iterdir():
+                candidates.append(env / "python.exe")
+
+    # Python en AppData (instalaciones de usuario desde python.org)
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    for p in sorted((local / "Programs" / "Python").glob("Python3*/python.exe")):
+        candidates.append(p)
+
+    # Pythons en el PATH del sistema
+    for cmd in ("python", "python3"):
+        try:
+            found = subprocess.run(
+                ["where", cmd] if os.name == "nt" else ["which", cmd],
+                capture_output=True, text=True
+            ).stdout.strip().splitlines()
+            for f in found:
+                candidates.append(Path(f.strip()))
+        except Exception:
+            pass
+
+    # Eliminar duplicados manteniendo orden y quitar el actual
+    seen, result = set(), []
+    current = Path(sys.executable).resolve()
+    for c in candidates:
+        try:
+            r = c.resolve()
+        except Exception:
+            continue
+        if r in seen or r == current or not c.exists():
+            continue
+        seen.add(r)
+        result.append(c)
+    return result
+
+
+def _has_whisperx(python_exe: Path) -> bool:
+    """Devuelve True si ese Python puede importar whisperx."""
+    try:
+        result = subprocess.run(
+            [str(python_exe), "-c", "import whisperx"],
+            capture_output=True, timeout=30
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def ensure_whisperx():
+    """
+    Si whisperx no está disponible en el Python actual busca otro que sí lo
+    tenga y relanza el script con él.
+    """
+    try:
+        import whisperx  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    for candidate in _candidate_pythons():
+        if _has_whisperx(candidate):
+            os.execv(str(candidate), [str(candidate)] + sys.argv)
+
+    if sys.version_info >= (3, 13):
+        print(
+            f"\n  AVISO: estás usando Python {sys.version_info.major}.{sys.version_info.minor}, "
+            "que todavía no es compatible con whisperx/ctranslate2.\n"
+            "  Instala Python 3.12 y ejecuta .\\setup.ps1 (crea el entorno .venv).\n"
+        )
+
+
+def refresh_windows_path():
+    """
+    Lee el PATH del registro de Windows e inyecta entradas nuevas (por ejemplo
+    ffmpeg instalado con winget en la misma sesión). También añade un ffmpeg
+    incluido junto a la aplicación (carpeta ffmpeg/bin o ffmpeg/).
+    """
+    if os.name == "nt":
+        try:
+            import winreg
+            paths = set(os.environ.get("PATH", "").split(os.pathsep))
+            for hive, subkey in [
+                (winreg.HKEY_LOCAL_MACHINE,
+                 r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                (winreg.HKEY_CURRENT_USER, r"Environment"),
+            ]:
+                try:
+                    with winreg.OpenKey(hive, subkey) as key:
+                        value, _ = winreg.QueryValueEx(key, "PATH")
+                        for p in value.split(os.pathsep):
+                            paths.add(os.path.expandvars(p))
+                except FileNotFoundError:
+                    pass
+            os.environ["PATH"] = os.pathsep.join(filter(None, paths))
+        except Exception:
+            pass
+
+    # FFmpeg empaquetado con la aplicación tiene prioridad
+    for sub in (APP_DIR / "ffmpeg" / "bin", APP_DIR / "ffmpeg"):
+        if (sub / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")).exists():
+            os.environ["PATH"] = str(sub) + os.pathsep + os.environ.get("PATH", "")
+            break
+
+
+def bootstrap():
+    """Llamar una vez al inicio de cada programa (consola o GUI)."""
+    ensure_whisperx()
+    refresh_windows_path()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Configuración y token
+# ─────────────────────────────────────────────────────────────────────────────
+
+DEFAULT_CONFIG = {
+    "model": "small",
+    "language": None,
+    "format": "txt",
+    "min_speakers": None,
+    "max_speakers": None,
+    "input_folder": str(APP_DIR),
+}
+
+
+def load_saved_token() -> str:
+    if TOKEN_FILE.exists():
+        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+        return token if token.startswith("hf_") else ""
+    return ""
+
+
+def save_token(token: str):
+    TOKEN_FILE.write_text(token.strip(), encoding="utf-8")
+    if os.name != "nt":
+        TOKEN_FILE.chmod(0o600)
+
+
+def delete_token():
+    if TOKEN_FILE.exists():
+        TOKEN_FILE.unlink()
+
+
+def mask_token(token) -> str:
+    return (token[:6] + "..." + token[-4:]) if token else ""
+
+
+def load_config() -> dict:
+    """Carga la configuración guardada; usa defaults si no existe."""
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.exists():
+        try:
+            saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            for key in DEFAULT_CONFIG:
+                if key in saved:
+                    cfg[key] = saved[key]
+        except Exception:
+            pass
+    if not cfg.get("input_folder"):
+        cfg["input_folder"] = str(APP_DIR)
+    else:
+        folder = Path(cfg["input_folder"]).expanduser()
+        cfg["input_folder"] = str(folder.resolve()) if folder.is_dir() else str(APP_DIR)
+    cfg["hf_token"] = load_saved_token() or None
+    return cfg
+
+
+def save_config(config: dict):
+    """Persiste la configuración (sin el token, que tiene su propio archivo)."""
+    to_save = {k: config.get(k, DEFAULT_CONFIG[k]) for k in DEFAULT_CONFIG}
+    CONFIG_FILE.write_text(json.dumps(to_save, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Información del sistema
+# ─────────────────────────────────────────────────────────────────────────────
+
+def check_ffmpeg() -> bool:
+    try:
+        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True)
+        return True
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return False
+
+
+def nvidia_gpu_name() -> str:
+    """Nombre de la GPU NVIDIA (vía nvidia-smi) o '' si no hay."""
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode == 0:
+            return r.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def nvidia_gpu_present() -> bool:
+    return bool(nvidia_gpu_name())
+
+
+def get_system_info() -> dict:
+    """Resumen del entorno (importa torch: puede tardar unos segundos)."""
+    info = {
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "ffmpeg": check_ffmpeg(),
+        "gpu_name": nvidia_gpu_name(),
+        "whisperx": False,
+        "torch": None,
+        "cuda": False,
+        "cuda_fix_cmd": None,
+    }
+    try:
+        import whisperx  # noqa: F401
+        info["whisperx"] = True
+    except ImportError:
+        pass
+    try:
+        import torch
+        info["torch"] = torch.__version__
+        info["cuda"] = bool(torch.cuda.is_available())
+    except ImportError:
+        pass
+    if info["gpu_name"] and not info["cuda"]:
+        info["cuda_fix_cmd"] = TORCH_CUDA_CMD
+    return info
+
+
+def verify_hf_token(token: str) -> dict:
+    """
+    Comprueba que el token sea válido y que la cuenta tenga acceso a los
+    modelos de pyannote. Devuelve:
+      {"valid": bool, "user": str|None, "models": {repo: bool}, "error": str|None}
+    """
+    out = {"valid": False, "user": None, "models": {}, "error": None}
+    try:
+        from huggingface_hub import HfApi
+    except ImportError:
+        out["error"] = "huggingface_hub no está instalado."
+        return out
+
+    api = HfApi()
+    try:
+        out["user"] = api.whoami(token=token).get("name")
+        out["valid"] = True
+    except Exception as exc:
+        out["error"] = f"Token inválido o sin conexión ({type(exc).__name__})."
+        return out
+
+    for repo in GATED_MODELS:
+        try:
+            api.auth_check(repo_id=repo, token=token)
+            out["models"][repo] = True
+        except AttributeError:  # huggingface_hub antiguo sin auth_check
+            try:
+                from huggingface_hub import hf_hub_download
+                hf_hub_download(repo, "config.yaml", token=token)
+                out["models"][repo] = True
+            except Exception:
+                out["models"][repo] = False
+        except Exception:
+            out["models"][repo] = False
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# FFmpeg — extracción de audio
+# ─────────────────────────────────────────────────────────────────────────────
+
+def extract_audio(input_path: str, output_path: str) -> str:
+    cmd = ["ffmpeg", "-i", input_path, "-ar", "16000", "-ac", "1", "-vn", "-y", output_path]
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW: sin ventana de consola
+    result = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    if result.returncode != 0:
+        raise RuntimeError(f"FFmpeg no pudo procesar '{input_path}'.\n{result.stderr}")
+    return output_path
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Progreso
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _fmt_clock(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def console_emit(info: dict):
+    """Emisor por defecto: una línea de texto por evento."""
+    pct = f"{info['pct']:5.1f}%" if info["pct"] is not None else "  ... (sin % disponible aún)"
+    print(
+        f"         [{_fmt_clock(info['elapsed'])}] {info['stage']}: {pct}"
+        f"   (en esta etapa: {_fmt_clock(info['stage_elapsed'])})",
+        flush=True,
+    )
+
+
+class ProgressReporter:
+    """
+    Informa el avance mediante `emit(info)` cada `interval` segundos y cada vez
+    que cambia de etapa. Corre en un hilo aparte, así sigue avisando aunque la
+    etapa sea larga (sirve para comprobar que el proceso no está colgado).
+
+    `info` = {stage, stage_index, stage_total, pct (None|0-100), elapsed, stage_elapsed}
+
+    También permite cancelar: si `cancel_event` se activa, el siguiente
+    `update()` / `stage()` lanza CancelledError y detiene el trabajo.
+    """
+
+    def __init__(self, emit=console_emit, interval: float = 15.0, cancel_event=None):
+        self.emit = emit
+        self.interval = interval
+        self.cancel_event = cancel_event
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._t0 = time.time()
+        self._stage = ""
+        self._stage_index = 0
+        self._stage_total = 3
+        self._stage_t0 = self._t0
+        self._pct = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _check_cancel(self):
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise CancelledError()
+
+    def stage(self, name: str, index: int = 0, total: int = 3):
+        self._check_cancel()
+        with self._lock:
+            self._stage, self._stage_index, self._stage_total = name, index, total
+            self._stage_t0 = time.time()
+            self._pct = None
+        self._emit()
+
+    def update(self, pct: float):
+        """Callback de progreso de whisperx (0-100)."""
+        self._check_cancel()
+        with self._lock:
+            self._pct = max(0.0, min(100.0, float(pct)))
+
+    def finish_stage(self):
+        with self._lock:
+            self._pct = 100.0
+        self._emit()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            now = time.time()
+            return {
+                "stage": self._stage,
+                "stage_index": self._stage_index,
+                "stage_total": self._stage_total,
+                "pct": self._pct,
+                "elapsed": now - self._t0,
+                "stage_elapsed": now - self._stage_t0,
+            }
+
+    def _emit(self):
+        if not self._stage:  # todavía no empezó ninguna etapa
+            return
+        try:
+            self.emit(self.snapshot())
+        except Exception:
+            pass
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            self._emit()
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=1)
+
+
+def _with_progress(func, reporter: ProgressReporter) -> dict:
+    """kwargs con progress_callback si la función de whisperx lo soporta."""
+    try:
+        if "progress_callback" in inspect.signature(func).parameters:
+            return {"progress_callback": reporter.update}
+    except (TypeError, ValueError):
+        pass
+    return {}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Transcripción + diarización
+# ─────────────────────────────────────────────────────────────────────────────
+
+def explain_diarization_error(exc: Exception) -> str:
+    """Mensaje claro cuando falla la identificación de hablantes."""
+    msg = str(exc)
+    if "gated" in msg.lower() or "403" in msg or "401" in msg:
+        return (
+            "La identificación de hablantes falló: HuggingFace rechazó el acceso al modelo.\n"
+            "Tu token parece válido, pero tu cuenta aún no aceptó los términos de uso.\n"
+            "Inicia sesión en HuggingFace y pulsa 'Agree and access repository' en:\n"
+            + "\n".join(f"  • https://huggingface.co/{m}" for m in GATED_MODELS)
+            + "\nSi usas un token 'fine-grained', activa 'Read access to contents of all "
+            "public gated repos you can access'. Luego vuelve a ejecutar."
+        )
+    return f"La identificación de hablantes falló: {type(exc).__name__}: {msg[:300]}"
+
+
+def _free_memory(torch):
+    gc.collect()
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def transcribe_and_diarize(audio_path: str, config: dict,
+                           reporter: ProgressReporter, log=print) -> dict:
+    """Transcribe, alinea y (si hay token) identifica hablantes. Devuelve el resultado de whisperx."""
+    try:
+        import whisperx
+        import torch
+    except ImportError as exc:
+        raise RuntimeError(
+            "whisperx no está instalado en este entorno Python.\n"
+            f"Python en uso: {sys.executable}\n"
+            f"Solución: {sys.executable} -m pip install -r requirements.txt"
+        ) from exc
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    compute_type = "float16" if device == "cuda" else "int8"
+    model_size = config["model"]
+    language = config.get("language")
+    hf_token = config.get("hf_token")
+
+    if device == "cpu" and nvidia_gpu_present():
+        log("⚠ Se detectó una GPU NVIDIA, pero PyTorch está instalado SOLO para CPU "
+            f"(versión {torch.__version__}). Será mucho más lento.")
+        log(f"  Para usar la GPU: {TORCH_CUDA_CMD}")
+
+    log(f"Dispositivo: {device.upper()}  |  Modelo Whisper: {model_size}  |  "
+        f"Idioma: {language or 'auto-detección'}")
+
+    # ── 1. Transcripción ────────────────────────────────────────────────────
+    def run_asr(asr_device, asr_compute):
+        reporter.stage("Cargando modelo Whisper (puede descargarse la primera vez)", 1)
+        model = whisperx.load_model(model_size, asr_device, compute_type=asr_compute,
+                                    language=language)
+        reporter.stage("Leyendo audio", 1)
+        audio = whisperx.load_audio(audio_path)
+        reporter.stage("Transcribiendo", 1)
+        res = model.transcribe(audio, batch_size=8,
+                               **_with_progress(model.transcribe, reporter))
+        del model
+        return audio, res
+
+    try:
+        audio, result = run_asr(device, compute_type)
+    except CancelledError:
+        raise
+    except Exception as exc:
+        if device != "cuda":
+            raise
+        log(f"⚠ Whisper no pudo usar la GPU ({type(exc).__name__}: {str(exc)[:150]}). "
+            "Reintentando en CPU...")
+        _free_memory(torch)
+        audio, result = run_asr("cpu", "int8")
+    reporter.finish_stage()
+    _free_memory(torch)
+
+    detected_lang = result.get("language", "desconocido")
+    log(f"Idioma detectado: {detected_lang}  |  Segmentos: {len(result.get('segments', []))}")
+
+    # ── 2. Alineación de timestamps ──────────────────────────────────────────
+    try:
+        reporter.stage("Cargando modelo de alineación", 2)
+        model_a, metadata = whisperx.load_align_model(language_code=detected_lang, device=device)
+        reporter.stage("Alineando timestamps por palabra", 2)
+        try:  # whisperx.align es un wrapper sin firma; la función real está en .alignment
+            from whisperx.alignment import align as align_fn
+        except ImportError:
+            align_fn = whisperx.align
+        result = align_fn(
+            result["segments"], model_a, metadata, audio, device,
+            return_char_alignments=False,
+            **_with_progress(align_fn, reporter),
+        )
+        del model_a
+        reporter.finish_stage()
+    except CancelledError:
+        raise
+    except Exception as exc:
+        log(f"Advertencia: alineación omitida ({exc})")
+    _free_memory(torch)
+
+    # ── 3. Identificación de hablantes ───────────────────────────────────────
+    if hf_token:
+        try:
+            diarize_kwargs = {}
+            if config.get("min_speakers"):
+                diarize_kwargs["min_speakers"] = config["min_speakers"]
+            if config.get("max_speakers"):
+                diarize_kwargs["max_speakers"] = config["max_speakers"]
+
+            reporter.stage("Cargando modelo de hablantes (puede descargarse la primera vez)", 3)
+            # whisperx recientes: whisperx.diarize.DiarizationPipeline(token=...)
+            # whisperx antiguos: whisperx.DiarizationPipeline(use_auth_token=...)
+            try:
+                from whisperx.diarize import DiarizationPipeline
+            except ImportError:
+                DiarizationPipeline = whisperx.DiarizationPipeline
+            try:
+                diarize_model = DiarizationPipeline(token=hf_token, device=device)
+            except TypeError:
+                diarize_model = DiarizationPipeline(use_auth_token=hf_token, device=device)
+
+            reporter.stage("Identificando hablantes", 3)
+            diarize_segments = diarize_model(
+                audio, **diarize_kwargs, **_with_progress(diarize_model.__call__, reporter)
+            )
+            reporter.finish_stage()
+            result = whisperx.assign_word_speakers(diarize_segments, result)
+
+            speakers = {s.get("speaker") for s in result.get("segments", []) if s.get("speaker")}
+            if speakers:
+                log(f"Hablantes detectados: {len(speakers)} — {', '.join(sorted(speakers))}")
+            else:
+                log("Advertencia: no se asignó ningún hablante a los segmentos.")
+        except CancelledError:
+            raise
+        except Exception as exc:
+            log("✗ " + explain_diarization_error(exc))
+            log("(La transcripción se guardará igualmente, con un único hablante.)")
+    else:
+        log("Sin token → identificación de hablantes omitida.")
+
+    return result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Formateo de salida
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _fmt_time(seconds: float) -> str:
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = int(seconds % 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _srt_time(seconds: float) -> str:
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = int(seconds % 60)
+    ms = int((seconds - int(seconds)) * 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def group_segments(segments: list) -> list:
+    """Une segmentos consecutivos del mismo hablante: [{speaker, start, text}]."""
+    groups = []
+    for seg in segments:
+        txt = seg.get("text", "").strip()
+        if not txt:
+            continue
+        spk = seg.get("speaker")
+        if groups and groups[-1]["speaker"] == spk:
+            groups[-1]["text"] += " " + txt
+        else:
+            groups.append({"speaker": spk, "start": seg.get("start", 0.0), "text": txt})
+    return groups
+
+
+def format_txt(segments: list) -> str:
+    lines = [
+        f"[{_fmt_time(g['start'])}] {g['speaker'] or 'HABLANTE'}: {g['text']}"
+        for g in group_segments(segments)
+    ]
+    return "\n\n".join(lines) if lines else "(sin transcripción)"
+
+
+def format_json(segments: list) -> str:
+    out = [
+        {
+            "speaker": seg.get("speaker", "DESCONOCIDO"),
+            "start": round(seg.get("start", 0.0), 2),
+            "end": round(seg.get("end", 0.0), 2),
+            "text": seg.get("text", "").strip(),
+        }
+        for seg in segments
+    ]
+    return json.dumps(out, ensure_ascii=False, indent=2)
+
+
+def format_srt(segments: list) -> str:
+    lines = []
+    for i, seg in enumerate(segments, start=1):
+        txt = seg.get("text", "").strip()
+        if not txt:
+            continue
+        spk = seg.get("speaker")
+        label = f"[{spk}] " if spk else ""
+        lines.append(
+            f"{i}\n{_srt_time(seg.get('start', 0))}"
+            f" --> {_srt_time(seg.get('end', 0))}\n{label}{txt}\n"
+        )
+    return "\n".join(lines)
+
+
+def format_output(segments: list, fmt: str) -> str:
+    if fmt == "json":
+        return format_json(segments)
+    if fmt == "srt":
+        return format_srt(segments)
+    return format_txt(segments)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Trabajo completo: archivo → texto
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_job(input_path, config: dict, reporter: ProgressReporter = None, log=print) -> dict:
+    """
+    Extrae el audio (si hace falta), transcribe, identifica hablantes y guarda el
+    resultado junto al archivo original.
+
+    Devuelve {"output_path", "content", "segments", "groups", "speakers"}.
+    Lanza RuntimeError (error legible) o CancelledError.
+    """
+    input_path = Path(input_path)
+    own_reporter = reporter is None
+    if own_reporter:
+        reporter = ProgressReporter()
+
+    output_path = input_path.with_suffix(EXT_MAP[config["format"]])
+    temp_audio = None
+    try:
+        suffix = input_path.suffix.lower()
+        if suffix in VIDEO_EXTENSIONS or suffix not in AUDIO_EXTENSIONS:
+            reporter.stage(f"Extrayendo audio de '{input_path.name}'", 0)
+            temp_audio = str(input_path.with_suffix(".temp_audio.wav"))
+            extract_audio(str(input_path), temp_audio)
+            audio_path = temp_audio
+            log("Audio extraído correctamente.")
+        elif suffix != ".wav":
+            reporter.stage(f"Convirtiendo '{input_path.name}' a WAV", 0)
+            temp_audio = str(input_path.with_suffix(".temp_audio.wav"))
+            extract_audio(str(input_path), temp_audio)
+            audio_path = temp_audio
+        else:
+            audio_path = str(input_path)
+
+        result = transcribe_and_diarize(audio_path, config, reporter, log)
+    finally:
+        if temp_audio and os.path.exists(temp_audio):
+            try:
+                os.remove(temp_audio)
+            except OSError:
+                pass
+        if own_reporter:
+            reporter.stop()
+
+    segments = result.get("segments", [])
+    content = format_output(segments, config["format"])
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(content, encoding="utf-8")
+
+    return {
+        "output_path": str(output_path),
+        "content": content,
+        "segments": segments,
+        "groups": group_segments(segments),
+        "speakers": sorted({s.get("speaker") for s in segments if s.get("speaker")}),
+    }
