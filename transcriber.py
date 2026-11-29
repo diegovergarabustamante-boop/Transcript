@@ -12,6 +12,9 @@ import os
 import sys
 import subprocess
 import json
+import time
+import inspect
+import threading
 from pathlib import Path
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -546,6 +549,79 @@ def extract_audio(input_path: str, output_path: str) -> str:
 # Transcripción + Diarización
 # ─────────────────────────────────────────────────────────────────────────────
 
+class ProgressReporter:
+    """
+    Imprime cada `interval` segundos qué etapa está en curso y su porcentaje,
+    para poder comprobar que el proceso no está colgado.
+    Corre en un hilo aparte, así sigue avisando aunque la etapa sea larga.
+    """
+
+    def __init__(self, interval: float = 15.0):
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._t0 = time.time()
+        self._stage = ""
+        self._stage_t0 = self._t0
+        self._pct = None          # None = la etapa no informa porcentaje
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _fmt(seconds: float) -> str:
+        seconds = int(seconds)
+        return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+    def stage(self, name: str):
+        """Empieza una etapa nueva (sin porcentaje hasta que llegue el primero)."""
+        with self._lock:
+            self._stage = name
+            self._stage_t0 = time.time()
+            self._pct = None
+        self._print()
+
+    def update(self, pct: float):
+        """Callback de progreso: recibe 0-100."""
+        with self._lock:
+            self._pct = max(0.0, min(100.0, float(pct)))
+
+    def _print(self):
+        with self._lock:
+            now = time.time()
+            pct = f"{self._pct:5.1f}%" if self._pct is not None else "  ... (sin % disponible aún)"
+            line = (f"         [{self._fmt(now - self._t0)}] {self._stage}: {pct}"
+                    f"   (en esta etapa: {self._fmt(now - self._stage_t0)})")
+        print(line, flush=True)
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            self._print()
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=1)
+
+
+def _with_progress(func, reporter: ProgressReporter):
+    """Devuelve kwargs con progress_callback si la función de whisperx lo soporta."""
+    try:
+        if "progress_callback" in inspect.signature(func).parameters:
+            return {"progress_callback": reporter.update}
+    except (TypeError, ValueError):
+        pass
+    return {}
+
+
+def _nvidia_gpu_present() -> bool:
+    """True si hay una GPU NVIDIA con driver instalado (nvidia-smi responde)."""
+    try:
+        return subprocess.run(
+            ["nvidia-smi"], capture_output=True, timeout=10
+        ).returncode == 0
+    except Exception:
+        return False
+
+
 def _explain_diarization_error(exc: Exception):
     """Muestra un mensaje claro cuando falla la identificación de hablantes."""
     msg = str(exc)
@@ -583,17 +659,44 @@ def transcribe_and_diarize(audio_path: str, config: dict) -> dict:
     language = config.get("language")
     hf_token = config.get("hf_token")
 
+    if device == "cpu" and _nvidia_gpu_present():
+        print("\n  ⚠ Se detectó una GPU NVIDIA, pero PyTorch está instalado SOLO para CPU")
+        print(f"    (versión {torch.__version__}). La transcripción será mucho más lenta.")
+        print("    Para usar la GPU, cierra el programa y ejecuta:")
+        print("      pip install torch==2.8.0 torchaudio==2.8.0 --index-url "
+              "https://download.pytorch.org/whl/cu128")
+
     print(f"\n  Dispositivo     : {device.upper()}")
     print(f"  Modelo Whisper  : {model_size}")
     print(f"  Idioma          : {language or 'auto-detección'}")
 
+    print("\n  (Se imprimirá el progreso cada 15 s para confirmar que no está colgado)")
+    progress = ProgressReporter(interval=15)
+    try:
+        return _run_pipeline(
+            whisperx, progress, audio_path, device, compute_type,
+            model_size, language, hf_token, config,
+        )
+    finally:
+        progress.stop()
+
+
+def _run_pipeline(whisperx, progress, audio_path, device, compute_type,
+                  model_size, language, hf_token, config) -> dict:
     # ── 1. Transcripción ────────────────────────────────────────────────────
     print("\n  ► [1/3] Transcribiendo audio...")
+    progress.stage("1/3 Cargando modelo Whisper (puede descargarse la primera vez)")
     model = whisperx.load_model(
         model_size, device, compute_type=compute_type, language=language
     )
+    progress.stage("1/3 Leyendo audio")
     audio = whisperx.load_audio(audio_path)
-    result = model.transcribe(audio, batch_size=8)
+    progress.stage("1/3 Transcribiendo")
+    result = model.transcribe(
+        audio, batch_size=8, **_with_progress(model.transcribe, progress)
+    )
+    progress.update(100)
+    progress._print()
 
     detected_lang = result.get("language", "desconocido")
     print(f"         Idioma detectado : {detected_lang}")
@@ -603,14 +706,23 @@ def transcribe_and_diarize(audio_path: str, config: dict) -> dict:
     # ── 2. Alineación de timestamps ──────────────────────────────────────────
     print("\n  ► [2/3] Alineando timestamps por palabra...")
     try:
+        progress.stage("2/3 Cargando modelo de alineación")
         model_a, metadata = whisperx.load_align_model(
             language_code=detected_lang, device=device
         )
-        result = whisperx.align(
+        progress.stage("2/3 Alineando timestamps")
+        try:  # whisperx.align es un wrapper sin firma; la función real está en .alignment
+            from whisperx.alignment import align as align_fn
+        except ImportError:
+            align_fn = whisperx.align
+        result = align_fn(
             result["segments"], model_a, metadata, audio, device,
             return_char_alignments=False,
+            **_with_progress(align_fn, progress),
         )
         del model_a
+        progress.update(100)
+        progress._print()
     except Exception as exc:
         print(f"         Advertencia: alineación omitida ({exc})")
 
@@ -618,6 +730,7 @@ def transcribe_and_diarize(audio_path: str, config: dict) -> dict:
     if hf_token:
         print("\n  ► [3/3] Identificando hablantes...")
         try:
+            progress.stage("3/3 Cargando modelo de hablantes (puede descargarse la primera vez)")
             diarize_kwargs = {}
             if config.get("min_speakers"):
                 diarize_kwargs["min_speakers"] = config["min_speakers"]
@@ -634,7 +747,12 @@ def transcribe_and_diarize(audio_path: str, config: dict) -> dict:
                 diarize_model = DiarizationPipeline(token=hf_token, device=device)
             except TypeError:
                 diarize_model = DiarizationPipeline(use_auth_token=hf_token, device=device)
-            diarize_segments = diarize_model(audio, **diarize_kwargs)
+            progress.stage("3/3 Identificando hablantes")
+            diarize_segments = diarize_model(
+                audio, **diarize_kwargs, **_with_progress(diarize_model.__call__, progress)
+            )
+            progress.update(100)
+            progress._print()
             result = whisperx.assign_word_speakers(diarize_segments, result)
 
             speakers = {s.get("speaker") for s in result.get("segments", []) if s.get("speaker")}
