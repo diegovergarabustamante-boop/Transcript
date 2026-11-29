@@ -1,14 +1,28 @@
 # Transcriptor de Audio/Video con Identificación de Hablantes
 
-Programa que:
+Programa con menú interactivo que:
 1. **Lee** archivos de audio (MP3, WAV, FLAC, M4A…) o video (MP4, MKV, AVI, MOV…)
 2. **Extrae el audio** del video automáticamente con FFmpeg
 3. **Transcribe** el contenido a texto usando OpenAI Whisper (vía WhisperX)
-4. **Diferencia a los hablantes** por tono de voz (*speaker diarization*) con pyannote.audio
+4. **Diferencia a los hablantes** por la voz (*speaker diarization*) con pyannote.audio
 
 ---
 
-## Requisitos previos
+## Enlaces rápidos
+
+| Para qué | Enlace |
+|----------|--------|
+| Descargar Python 3.12 | https://www.python.org/downloads/ |
+| Descargar FFmpeg (Windows) | https://ffmpeg.org/download.html |
+| Crear cuenta en HuggingFace | https://huggingface.co/join |
+| Crear el token de acceso | https://huggingface.co/settings/tokens |
+| Aceptar términos: modelo de hablantes (principal) | https://huggingface.co/pyannote/speaker-diarization-community-1 |
+| Aceptar términos: modelo de hablantes (compatibilidad) | https://huggingface.co/pyannote/speaker-diarization-3.1 |
+| Aceptar términos: modelo de segmentación | https://huggingface.co/pyannote/segmentation-3.0 |
+
+---
+
+## Instalación (una sola vez)
 
 ### 1. Python 3.10, 3.11 o 3.12
 Descarga desde https://www.python.org/downloads/
@@ -18,16 +32,25 @@ Descarga desde https://www.python.org/downloads/
 ### 2. FFmpeg
 Necesario para extraer audio de archivos de video.
 
-**Windows:**
+**Con winget (recomendado en Windows):**
+```powershell
+winget install --id Gyan.FFmpeg -e
+```
+
+**Manual:**
 1. Descarga desde https://ffmpeg.org/download.html (versión "essentials_build")
 2. Descomprime y copia el contenido a `C:\ffmpeg\`
-3. Agrega `C:\ffmpeg\bin` a la variable de entorno `PATH`:
-   - Busca "Variables de entorno" en el menú Inicio
-   - En "Variables del sistema" → `Path` → Nuevo → `C:\ffmpeg\bin`
-4. Verifica: abre una terminal nueva y escribe `ffmpeg -version`
+3. Agrega `C:\ffmpeg\bin` a la variable de entorno `PATH`
+4. Abre una terminal nueva y verifica con `ffmpeg -version`
 
 ### 3. Dependencias de Python
-Abre una terminal en esta carpeta y ejecuta (Windows / PowerShell):
+Abre PowerShell en esta carpeta y ejecuta:
+
+```powershell
+.\setup.ps1
+```
+
+Crea el entorno `.venv`, detecta si tienes GPU NVIDIA e instala todo. O hazlo a mano:
 
 ```powershell
 py -3.12 -m venv .venv
@@ -36,77 +59,66 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-O simplemente ejecuta `.\setup.ps1`, que hace lo mismo y detecta GPU automáticamente.
-
-> **GPU (opcional, mucho más rápido):** Si tienes una GPU NVIDIA, instala PyTorch con CUDA antes del resto:
+> **GPU NVIDIA (opcional, mucho más rápido):** instala PyTorch con CUDA antes del resto:
 > ```powershell
-> pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
+> pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 > pip install -r requirements.txt
 > ```
 
 ### 4. Token de HuggingFace (para identificar hablantes)
 
-La identificación de hablantes usa modelos de `pyannote.audio`. Para usarlos:
+Sin este paso el programa transcribe, pero **no** diferencia hablantes (todo sale como un solo hablante).
 
-1. Crea una cuenta gratuita en https://huggingface.co
-2. Acepta los términos de uso de estos modelos (es obligatorio):
+1. Crea una cuenta gratuita: https://huggingface.co/join
+2. **Acepta los términos de uso** de estos tres modelos. Inicia sesión y pulsa **"Agree and access repository"** en cada uno (es obligatorio):
+   - https://huggingface.co/pyannote/speaker-diarization-community-1
    - https://huggingface.co/pyannote/speaker-diarization-3.1
    - https://huggingface.co/pyannote/segmentation-3.0
-3. Genera un **Access Token** en https://huggingface.co/settings/tokens
-4. Usa el token con el argumento `--hf-token` al ejecutar el programa
-
-> Sin el token, el programa transcribe el texto pero **no** diferenciará hablantes.
+3. Crea un **Access Token** en https://huggingface.co/settings/tokens
+   - Tipo *Read* sirve. Si eliges *Fine-grained*, activa **"Read access to contents of all public gated repos you can access"**.
+4. Copia el token (empieza con `hf_`). Lo pegarás en el programa la primera vez (ver abajo).
 
 ---
 
 ## Uso
 
-### Sintaxis general
-```
-python transcriber.py <archivo> [opciones]
-```
-
-### Ejemplos
-
-**Transcripción simple (sin identificar hablantes):**
-```bash
-python transcriber.py entrevista.mp4 --model small --language es
+### 1. Iniciar el programa
+```powershell
+.\.venv\Scripts\Activate.ps1
+python transcriber.py
 ```
 
-**Con identificación de hablantes:**
-```bash
-python transcriber.py entrevista.mp4 --hf-token hf_XXXXXXXXXX --language es
+Aunque ejecutes `python` con otra versión, el programa se relanza solo con el Python del `.venv`.
+
+### 2. Menú principal
+
+```
+[1] Seleccionar archivo y transcribir
+[2] Configuración  (modelo, idioma, formato, hablantes...)
+[3] Configurar Token HuggingFace
+[4] Salir
 ```
 
-**Podcast con 2 personas, salida en JSON:**
-```bash
-python transcriber.py podcast.mp3 --hf-token hf_XXXXXXXXXX --max-speakers 2 --format json
-```
+### 3. Primera vez: configura el token
+1. Elige **[3] Configurar Token HuggingFace** → **Ingresar token ahora**.
+2. Pega tu token `hf_...` y responde `s` para guardarlo (queda en `.hf_token`, que no se sube a git).
+3. En las próximas sesiones se carga solo.
 
-**Reunión larga, modelo más preciso, subtítulos SRT:**
-```bash
-python transcriber.py reunion.mp4 --model large-v3 --hf-token hf_XXXXXXXXXX --format srt --output subtitulos.srt
-```
+### 4. Transcribir
+1. Elige **[1] Seleccionar archivo y transcribir** y escoge el archivo de audio o video.
+2. Revisa la configuración y confirma con **Iniciar transcripción**.
+3. Al terminar, el resultado se guarda **junto al archivo original**, con el mismo nombre y la extensión del formato elegido (`.txt`, `.json` o `.srt`). Verás una vista previa en pantalla.
 
-**Audio ya en WAV, detectar idioma automáticamente:**
-```bash
-python transcriber.py grabacion.wav --hf-token hf_XXXXXXXXXX
-```
-
----
-
-## Opciones disponibles
+### Opciones del menú **[2] Configuración**
 
 | Opción | Valores | Descripción |
 |--------|---------|-------------|
-| `--model` | `tiny` `base` `small` `medium` `large-v2` `large-v3` | Tamaño del modelo Whisper. Más grande = más preciso y lento. **Recomendado:** `small` o `medium` |
-| `--language` | `es`, `en`, `fr`, `pt`… | Idioma del audio. Se detecta automáticamente si no se especifica |
-| `--hf-token` | `hf_XXXX` | Token de HuggingFace para identificación de hablantes |
-| `--min-speakers` | número | Mínimo de hablantes esperados |
-| `--max-speakers` | número | Máximo de hablantes esperados (ayuda a mejorar la precisión) |
-| `--format` | `txt` `json` `srt` | Formato del archivo de salida |
-| `--output` | ruta | Ruta del archivo de salida (por defecto usa el nombre del input) |
-| `--keep-audio` | — | No elimina el archivo WAV temporal extraído del video |
+| Modelo Whisper | `tiny` `base` `small` `medium` `large-v2` `large-v3` | Más grande = más preciso y lento. **Recomendado:** `small` o `medium` |
+| Idioma | `es`, `en`, `fr`, `pt`… o automático | Se detecta solo si no se especifica; fijarlo mejora la precisión |
+| Token HuggingFace | `hf_XXXX` | Necesario para identificar hablantes |
+| Formato de salida | `txt` `json` `srt` | Formato del archivo resultante |
+| Máx. / Mín. hablantes | número o Auto | Si sabes cuántas personas hablan (por ejemplo 2), indicarlo mejora la precisión |
+| Carpeta inicial | ruta | Carpeta donde el programa busca los archivos |
 
 ---
 
@@ -157,23 +169,27 @@ python transcriber.py grabacion.wav --hf-token hf_XXXXXXXXXX
 
 ## Solución de problemas
 
+**`pip install` falla con `ctranslate2` / "No matching distribution"**
+- Estás usando Python 3.13 o superior. Instala Python 3.12 y usa `.\setup.ps1`.
+
 **`ModuleNotFoundError: No module named 'whisperx'`**
-```bash
-pip install whisperx
-```
+- Activa el entorno: `.\.venv\Scripts\Activate.ps1`, o ejecuta `.\setup.ps1`.
 
 **`ffmpeg not found`**
-- Verifica que FFmpeg esté instalado y en el PATH
-- Abre una terminal nueva después de modificar el PATH
+- Instálalo con `winget install --id Gyan.FFmpeg -e` y abre una terminal nueva.
 
-**La diarización no funciona / error con pyannote**
-- Confirma que aceptaste los términos de uso en HuggingFace (ver paso 4 del setup)
-- Verifica que el token sea correcto
-- Prueba con `--max-speakers 2` si sabes cuántas personas hay
+**Todo sale como un solo hablante (`HABLANTE` o `SPEAKER_00`)**
+- Falta el token, o tu cuenta no aceptó los términos de los modelos. Revisa el paso 4 de la instalación y acepta **los tres** enlaces.
+- El programa muestra un mensaje en rojo ("✗ La identificación de hablantes falló") con el motivo.
+- Si sabes cuántas personas hablan, fija **Máx./Mín. hablantes** en la configuración.
+
+**Error 403 / "gated repo" / "Cannot access gated repo"**
+- Inicia sesión en HuggingFace con la **misma cuenta** que generó el token y pulsa "Agree and access repository" en los tres modelos.
+- Si el token es *fine-grained*, activa el permiso de leer repos *gated*.
 
 **El programa es muy lento**
-- Usa un modelo más pequeño: `--model tiny` o `--model base`
-- Si tienes GPU NVIDIA, instala PyTorch con CUDA (ver sección de instalación)
+- Usa un modelo más pequeño (`tiny` o `base`).
+- Con GPU NVIDIA, instala PyTorch con CUDA (ver instalación).
 
 **Idioma detectado incorrectamente**
-- Especifica el idioma manualmente: `--language es`
+- Fíjalo manualmente en **[2] Configuración → Idioma**.

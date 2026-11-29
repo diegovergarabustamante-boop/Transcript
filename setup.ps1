@@ -89,13 +89,13 @@ try {
     & nvidia-smi 2>&1 | Out-Null
     if ($LASTEXITCODE -eq 0) {
         $hasCuda = $true
-        Write-Host "  OK GPU NVIDIA detectada - instalando PyTorch con CUDA 12.1"
+        Write-Host "  OK GPU NVIDIA detectada - instalando PyTorch con CUDA 12.8"
     }
 } catch { }
 
 if ($hasCuda) {
     Write-Host "  Instalando PyTorch (CUDA)..."
-    & $venvPip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121 --quiet
+    & $venvPip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128 --quiet
 } else {
     Write-Host "  Sin GPU - instalando PyTorch (CPU)..."
     & $venvPip install torch torchaudio --quiet

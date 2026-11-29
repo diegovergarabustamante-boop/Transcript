@@ -546,6 +546,23 @@ def extract_audio(input_path: str, output_path: str) -> str:
 # Transcripción + Diarización
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _explain_diarization_error(exc: Exception):
+    """Muestra un mensaje claro cuando falla la identificación de hablantes."""
+    msg = str(exc)
+    if "gated" in msg.lower() or "403" in msg or "401" in msg:
+        print("\n  ✗ La identificación de hablantes falló: HuggingFace rechazó el acceso al modelo.")
+        print("    Tu token parece válido, pero tu cuenta aún no aceptó los términos de uso.")
+        print("    Inicia sesión en HuggingFace y pulsa 'Agree and access repository' en:")
+        print("      • https://huggingface.co/pyannote/speaker-diarization-community-1")
+        print("      • https://huggingface.co/pyannote/speaker-diarization-3.1")
+        print("      • https://huggingface.co/pyannote/segmentation-3.0")
+        print("    Si usas un token 'fine-grained', activa 'Read access to contents of all")
+        print("    public gated repos you can access'. Luego vuelve a ejecutar.")
+    else:
+        print(f"\n  ✗ La identificación de hablantes falló: {type(exc).__name__}: {msg[:300]}")
+    print("    (La transcripción se guardará igualmente, con un único hablante.)")
+
+
 def transcribe_and_diarize(audio_path: str, config: dict) -> dict:
     try:
         import whisperx
@@ -607,16 +624,26 @@ def transcribe_and_diarize(audio_path: str, config: dict) -> dict:
             if config.get("max_speakers"):
                 diarize_kwargs["max_speakers"] = config["max_speakers"]
 
-            diarize_model = whisperx.DiarizationPipeline(
-                use_auth_token=hf_token, device=device
-            )
-            diarize_segments = diarize_model(audio_path, **diarize_kwargs)
+            # En whisperx recientes la clase vive en whisperx.diarize y el parámetro
+            # se llama "token"; en las viejas estaba en whisperx.* y usaba "use_auth_token"
+            try:
+                from whisperx.diarize import DiarizationPipeline
+            except ImportError:
+                DiarizationPipeline = whisperx.DiarizationPipeline
+            try:
+                diarize_model = DiarizationPipeline(token=hf_token, device=device)
+            except TypeError:
+                diarize_model = DiarizationPipeline(use_auth_token=hf_token, device=device)
+            diarize_segments = diarize_model(audio, **diarize_kwargs)
             result = whisperx.assign_word_speakers(diarize_segments, result)
 
             speakers = {s.get("speaker") for s in result.get("segments", []) if s.get("speaker")}
-            print(f"         Hablantes detectados: {len(speakers)} — {', '.join(sorted(speakers))}")
+            if speakers:
+                print(f"         Hablantes detectados: {len(speakers)} — {', '.join(sorted(speakers))}")
+            else:
+                print("         Advertencia: no se asignó ningún hablante a los segmentos.")
         except Exception as exc:
-            print(f"         Advertencia: diarización falló ({exc})")
+            _explain_diarization_error(exc)
     else:
         print("\n  ► [3/3] Sin token → identificación de hablantes omitida.")
 
