@@ -1,5 +1,24 @@
 # Transcriptor de Audio/Video con Identificación de Hablantes
 
+> **In English:** Windows desktop app that transcribes audio and video files and tells
+> the speakers apart (*speaker diarization*). It extracts audio with FFmpeg, transcribes
+> with OpenAI Whisper (via WhisperX) and identifies speakers with pyannote.audio, running
+> on NVIDIA GPU (CUDA) or CPU. HTML/CSS/JS interface with pywebview, a queue for several
+> files with time estimates, history and a viewer with video playback. Exports TXT, JSON
+> or SRT subtitles. Ships as a Windows installer that downloads PyTorch and the AI models
+> on first run, with auto-update from GitHub Releases.
+>
+> **Tech stack:** Python, PyTorch, WhisperX, pyannote.audio, FFmpeg, pywebview,
+> Hugging Face, Inno Setup.
+
+![Resultado con hablantes identificados y renombrados](docs/screenshot-result.png)
+
+| Elegir archivos y ajustes | Cola con estimación de tiempo |
+|---|---|
+| ![Pantalla principal](docs/screenshot-main.png) | ![Cola de archivos](docs/screenshot-queue.png) |
+
+*Capturas de la interfaz con datos de ejemplo.*
+
 Programa con menú interactivo que:
 1. **Lee** archivos de audio (MP3, WAV, FLAC, M4A…) o video (MP4, MKV, AVI, MOV…)
 2. **Extrae el audio** del video automáticamente con FFmpeg
